@@ -8,3 +8,4 @@ openai
 pyvis
 networkx
 pandas
+llama-index-core

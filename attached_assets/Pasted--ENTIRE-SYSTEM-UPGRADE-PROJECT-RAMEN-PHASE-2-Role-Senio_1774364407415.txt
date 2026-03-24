@@ -1,0 +1,51 @@
+🍜 ENTIRE SYSTEM UPGRADE: PROJECT RAMEN PHASE 2
+Role: Senior AI Solutions Architect & Lead Python Developer.
+Objective: Upgrade Ramen into a scalable, two-level agentic knowledge graph with granular editing, high-performance semantic search, and production-ready Git configuration.
+
+1. DATABASE LAYER (Supabase SQL & database.py)
+Modify database.py and provide the following SQL to optimize search performance:
+
+Scoped Semantic Search: Implement a new PostgreSQL function match_elements_within_entity that takes a query_embedding, a target_ontology_id, and a threshold. It must perform cosine similarity ONLY on elements belonging to that specific entity type.
+
+Update Logic: Add an update_element_fields(element_id, new_metadata) function in database.py that performs a deep merge of the JSONB fields column, ensuring existing data isn't overwritten but enriched.
+
+Embeddings: Use OpenAI text-embedding-3-small for all new/updated records.
+
+2. BRAIN LAYER: TWO-STEP RECONCILIATION (brain.py)
+Refactor the process_input logic to follow this "Filtering Funnel":
+
+Step A (Ontology Check): Search the ontology_entities table using embeddings.
+
+If a match > 0.9 is found, use that Entity Type.
+
+If 0.7 < match < 0.9, ask: "I found a similar category: [Name]. Should I use it?".
+
+Step B (Scoped Element Search): Once the category is locked, search ONLY within the elements of that category.
+
+Edit/Update Intent: If a high-similarity match (>0.85) is found (e.g., User mentions "Madrid HQ" and it exists), the agent must switch to UPDATE MODE. It should fetch the current JSON, add the new info, and generate a business description for any new keys detected.
+
+New Record: If no match is found, proceed with INSERT.
+
+Step C (Relationships): Support SAME_AS relationship type to link potential duplicates for future merging.
+
+3. CONTEXT OPTIMIZATION (app.py & brain.py)
+Stop the JSON Dump: Do NOT pass the full graph JSON in the system prompt. Instead, only pass the "Active Slice" (the metadata of the identified Entity and the most similar Elements found in Step B).
+
+Business Descriptions: Ensure every new field or relationship created by the agent includes a mandatory description field in its metadata, generated via LLM reasoning.
+
+4. GIT & PRODUCTION READINESS
+Environment Hygiene: Create or update .gitignore to strictly exclude .venv/, __pycache__/, and .streamlit/secrets.toml.
+
+Config Management: Ensure all sensitive keys are pulled from os.environ or st.secrets.
+
+Documentation: Generate a schema.sql file in the root directory containing the updated table structures and the new RPC functions for scoped search.
+
+Constraints:
+
+Maintain the Vibe Coding style: clean, modular Python.
+
+Do not break existing Streamlit visualization components (PyVis).
+
+Use llama-index for high-level orchestration where applicable.
+
+Action: Review the current state of my files and apply these architectural upgrades now.

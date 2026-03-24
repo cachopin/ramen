@@ -1,16 +1,13 @@
 """
 brain.py — LlamaIndex + GPT-4o reasoning engine for Ramen.
 
-Priority intents (handled before anything else):
-  1. merge_elements  → Highlander pattern: find by name, merge, delete duplicates.
-  2. link_same_as    → Find two elements by name, create a SAME_AS relationship.
-
-Two-Step Reconciliation Funnel (for create/update):
-  Step A (Ontology):  embedding search — >0.90 reuse | 0.70–0.90 ask | <0.70 new
-  Step B (Elements):  scoped embedding search — >0.85 UPDATE | <0.85 INSERT
-
-Context: LLM only sees a light "Active Slice", never the full graph dump.
-Response style: action first, explanation second.
+Key capabilities:
+  - Chat history (last 10 turns) fed to the LLM for pronoun/context resolution.
+  - "actually…" / correction handling via history-aware replanning.
+  - Priority intents: merge, link_same_as, delete_element, delete_relationship, invert_relationship.
+  - Two-Step Reconciliation Funnel for create/update.
+  - Directional hierarchy intelligence (PART_OF: Child→Parent, etc.).
+  - Action first, explanation second.
 """
 
 import os
@@ -42,8 +39,34 @@ def _chat(system: str, user: str) -> str:
     return llm.chat(messages).message.content.strip()
 
 
+def _chat_with_history(system: str, history: list[dict], user_msg: str) -> str:
+    """
+    Build a full multi-turn chat with history for pronoun + context resolution.
+    history: list of {"role": "user"|"assistant", "content": str}
+    """
+    llm = _llm()
+    messages = [ChatMessage(role="system", content=system)]
+    for h in history:
+        role = h.get("role", "user")
+        if role in ("user", "assistant"):
+            messages.append(ChatMessage(role=role, content=h["content"]))
+    messages.append(ChatMessage(role="user", content=user_msg))
+    return llm.chat(messages).message.content.strip()
+
+
 def _json_chat(system: str, user: str) -> Any:
     raw = _chat(system, user + "\n\nRespond ONLY with valid JSON. No markdown fences.")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        cleaned = raw.strip().lstrip("```json").lstrip("```").rstrip("```").strip()
+        return json.loads(cleaned)
+
+
+def _json_chat_with_history(system: str, history: list[dict], user_msg: str) -> Any:
+    raw = _chat_with_history(
+        system, history, user_msg + "\n\nRespond ONLY with valid JSON. No markdown fences."
+    )
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -55,36 +78,63 @@ def _json_chat(system: str, user: str) -> Any:
 
 PLANNER_SYSTEM = """
 You are the reasoning engine for "Ramen", a Knowledge State Machine.
+You receive full conversation history so you can resolve pronouns ("them", "it", "those"),
+correct prior actions ("actually…"), and act on context from previous turns.
 
 ONTOLOGY LEVEL:
-  - Entity Types  (e.g. "Real Estate Asset") — each needs a description
-  - Relationship Types (e.g. "OWNED_BY", "SAME_AS") — each needs a description + from/to entity type names
+  - Entity Types  (e.g. "Real Estate Asset", "Division", "Holding Company")
+  - Relationship Types (e.g. "PART_OF", "OWNED_BY", "SAME_AS")
 
 ELEMENT LEVEL:
   - Elements — specific records belonging to an Entity Type
   - Each element field MUST have "value" AND "description"
-  - Element Relationships — links between two elements via a Relationship Type
+  - Element Relationships — directional links: { from_element → to_element }
 
-Parse the user's input and return: { "actions": [...] }
+HIERARCHY RULES (apply automatically — never ask the user):
+  - PART_OF / BELONGS_TO / REPORTS_TO → direction is Child → Parent
+    e.g. "Division PART_OF HoldingCompany" means from=Division, to=HoldingCompany
+  - OWNS / CONTROLS / PARENT_OF / HAS → direction is Parent → Child
+  - If the user says a relationship is "flipped" or "wrong direction", emit invert_relationship.
+  - If A is a HoldingCompany and B is a Division, PART_OF goes B→A automatically.
 
-Priority: if the user says "merge", "combine", "deduplicate", or "they are the same",
-emit a merge_elements or link_same_as action FIRST before any other actions.
+CORRECTION HANDLING:
+  - If the user says "actually…" or "that's wrong", treat the most recent assistant action
+    as the target for correction. Use history to infer what needs to be fixed.
+
+Parse the user's latest message (using history for context) and return: { "actions": [...] }
+
+PRIORITY ORDER — emit these before any create/update:
+  1. invert_relationship  — "flipped", "wrong direction", "reverse it"
+  2. delete_element       — "remove", "delete", "they left", applied to an element
+  3. delete_relationship  — "remove the link", "they are not part of", "undo that relationship"
+  4. merge_elements       — "merge", "combine", "deduplicate"
+  5. link_same_as         — "same as", "they are the same", two distinct names
 
 Allowed action types:
-  { "type": "merge_elements",          "name": str }
-    → Use when user says merge/combine/deduplicate elements with the same or similar name.
-      `name` is the element name to search for.
 
-  { "type": "link_same_as",            "element_a": str, "element_b": str }
-    → Use when user says two different-named elements are the same thing.
-      Creates a SAME_AS relationship between them without deleting either.
+  { "type": "invert_relationship",
+    "from_element": str, "to_element": str, "relationship_type": str }
+    → Swap the direction of an existing relationship.
 
-  { "type": "create_entity_type",      "name": str, "description": str }
-  { "type": "create_relationship_type","name": str, "description": str,
+  { "type": "delete_element", "name": str, "entity_type": str (optional) }
+    → Delete an element and all its relationships. Use name, never an ID.
+
+  { "type": "delete_relationship",
+    "from_element": str, "to_element": str, "relationship_type": str }
+    → Remove a specific directional link.
+
+  { "type": "merge_elements", "name": str }
+    → Highlander merge: all elements matching `name` → one survivor.
+
+  { "type": "link_same_as", "element_a": str, "element_b": str }
+    → SAME_AS link between two distinct elements.
+
+  { "type": "create_entity_type", "name": str, "description": str }
+  { "type": "create_relationship_type", "name": str, "description": str,
     "from_entity_type": str, "to_entity_type": str }
-  { "type": "create_element",          "name": str, "entity_type": str,
+  { "type": "create_element", "name": str, "entity_type": str,
     "fields": { "<field>": { "value": <any>, "description": str }, ... } }
-  { "type": "update_element",          "name": str, "entity_type": str,
+  { "type": "update_element", "name": str, "entity_type": str,
     "fields": { "<field>": { "value": <any>, "description": str }, ... } }
   { "type": "create_element_relationship",
     "from_element": str, "to_element": str, "relationship_type": str, "description": str }
@@ -92,21 +142,11 @@ Allowed action types:
   { "type": "unknown", "message": str }
 
 Rules:
-- ALL descriptions are MANDATORY. Never null or empty.
-- Generate business descriptions for any field the user didn't describe.
-- NEVER ask for element IDs. Use names; the system resolves them.
+- ALL descriptions MANDATORY. Never null or empty.
+- NEVER ask for IDs — always use names; the system resolves them.
+- Use conversation history to resolve "them", "it", "those", "the previous one", etc.
 - Emit ONLY JSON. No markdown. No extra text.
 """
-
-
-def parse_intent(user_text: str, light_context: dict) -> dict:
-    context = (
-        f"Known entity types: {light_context.get('entity_type_names', [])}\n"
-        f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
-        f"Recent elements (sample): {light_context.get('recent_element_names', [])}"
-    )
-    user_msg = f"{context}\n\nUser input:\n{user_text}"
-    return _json_chat(PLANNER_SYSTEM, user_msg)
 
 
 def _build_light_context() -> dict:
@@ -120,53 +160,133 @@ def _build_light_context() -> dict:
     }
 
 
-# ── Priority Action: Highlander Merge ─────────────────────────────────────────
+def parse_intent(user_text: str, light_context: dict, history: list[dict]) -> dict:
+    context = (
+        f"Known entity types: {light_context.get('entity_type_names', [])}\n"
+        f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
+        f"Recent elements (sample): {light_context.get('recent_element_names', [])}"
+    )
+    user_msg = f"{context}\n\nUser input:\n{user_text}"
+    return _json_chat_with_history(PLANNER_SYSTEM, history, user_msg)
 
-def handle_merge_elements(name: str) -> str:
-    """
-    Execute the Highlander merge for elements matching `name`.
-    Returns a formatted chat message.
-    """
-    result = db.merge_elements_by_name(name)
 
-    if not result["merged"]:
-        reason = result.get("reason", "Unknown error.")
-        candidates = result.get("candidates", [])
-        if candidates:
-            names = ", ".join(f'"{c["name"]}"' for c in candidates)
-            return (
-                f"ℹ️ Found {len(candidates)} element(s) matching **\"{name}\"** ({names}) "
-                f"but could not merge: {reason}"
-            )
-        return f"❌ {reason}"
+# ── Priority: Invert Relationship ─────────────────────────────────────────────
 
-    survivor = result["survivor"]
-    deleted = result.get("deleted_names", [])
-    deleted_fmt = ", ".join(f'"{d}"' for d in deleted)
-    field_count = result.get("total_fields_after_merge", 0)
+def handle_invert_relationship(
+    from_name: str, to_name: str, rel_type_name: str
+) -> str:
+    candidates_a = db.find_elements_by_name(from_name)
+    candidates_b = db.find_elements_by_name(to_name)
 
+    if not candidates_a:
+        return f"❌ Could not find element **\"{from_name}\"**."
+    if not candidates_b:
+        return f"❌ Could not find element **\"{to_name}\"**."
+
+    el_a = candidates_a[0]
+    el_b = candidates_b[0]
+
+    rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types()}
+    rel_type_id = rel_map.get(rel_type_name.lower()) if rel_type_name else None
+
+    result = db.invert_relationship(el_a["id"], el_b["id"], rel_type_id)
+
+    if result["inverted"]:
+        rel_label = rel_type_name or "relationship"
+        return (
+            f"🔀 **Inverted:** {rel_label} now goes "
+            f"**\"{el_b['name']}\" → \"{el_a['name']}\"** (was the opposite)."
+        )
+    return f"ℹ️ {result.get('reason', 'Could not invert.')}"
+
+
+# ── Priority: Delete Element ───────────────────────────────────────────────────
+
+def handle_delete_element(name: str, entity_type_hint: str = "") -> str:
+    candidates = db.find_elements_by_name(name)
+
+    if not candidates:
+        return f"❌ No element found matching **\"{name}\"**."
+
+    # If there's an entity type hint, prefer elements of that type
+    if entity_type_hint:
+        entity_map = {e["name"].lower(): e["id"] for e in db.list_entity_types()}
+        type_id = entity_map.get(entity_type_hint.lower())
+        if type_id:
+            typed = [c for c in candidates if c["entity_type_id"] == type_id]
+            if typed:
+                candidates = typed
+
+    target = candidates[0]
+    result = db.delete_element(target["id"])
     return (
-        f"⚡ **Merged {result['merged_count']} duplicate(s) into \"{survivor['name']}\".**\n"
-        f"Removed: {deleted_fmt}\n"
-        f"Survivor now has **{field_count} field(s)** with all data consolidated.\n"
-        f"All relationships have been retargeted to the survivor."
+        f"🗑 **Deleted element \"{target['name']}\"** "
+        f"and all its relationships."
     )
 
 
-# ── Priority Action: Link SAME_AS ─────────────────────────────────────────────
+# ── Priority: Delete Relationship ─────────────────────────────────────────────
+
+def handle_delete_relationship(
+    from_name: str, to_name: str, rel_type_name: str
+) -> str:
+    candidates_a = db.find_elements_by_name(from_name)
+    candidates_b = db.find_elements_by_name(to_name)
+
+    if not candidates_a:
+        return f"❌ Could not find element **\"{from_name}\"**."
+    if not candidates_b:
+        return f"❌ Could not find element **\"{to_name}\"**."
+
+    el_a = candidates_a[0]
+    el_b = candidates_b[0]
+
+    rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types()}
+    rel_type_id = rel_map.get(rel_type_name.lower()) if rel_type_name else None
+
+    result = db.delete_relationship(el_a["id"], el_b["id"], rel_type_id)
+
+    if result["deleted"]:
+        rel_label = rel_type_name or "relationship"
+        return (
+            f"🗑 **Removed {result['count']} \"{rel_label}\" link(s)** "
+            f"from **\"{el_a['name']}\"** → **\"{el_b['name']}\"**."
+        )
+    return f"ℹ️ {result.get('reason', 'No relationship deleted.')}"
+
+
+# ── Priority: Highlander Merge ────────────────────────────────────────────────
+
+def handle_merge_elements(name: str) -> str:
+    result = db.merge_elements_by_name(name)
+    if not result["merged"]:
+        candidates = result.get("candidates", [])
+        reason = result.get("reason", "")
+        if candidates:
+            names = ", ".join(f'"{c["name"]}"' for c in candidates)
+            return f"ℹ️ Found ({names}) but could not merge: {reason}"
+        return f"❌ {reason}"
+
+    survivor = result["survivor"]
+    deleted_fmt = ", ".join(f'"{d}"' for d in result.get("deleted_names", []))
+    return (
+        f"⚡ **Merged {result['merged_count']} duplicate(s) into \"{survivor['name']}\".**\n"
+        f"Removed: {deleted_fmt}\n"
+        f"Survivor now has **{result['total_fields_after_merge']} field(s)**. "
+        f"All relationships retargeted."
+    )
+
+
+# ── Priority: Link SAME_AS ────────────────────────────────────────────────────
 
 def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
-    """
-    Find both elements by name and link them with a SAME_AS relationship.
-    Returns a formatted chat message.
-    """
     candidates_a = db.find_elements_by_name(element_a_name)
     candidates_b = db.find_elements_by_name(element_b_name)
 
     if not candidates_a:
-        return f"❌ Could not find any element matching **\"{element_a_name}\"**."
+        return f"❌ Could not find element **\"{element_a_name}\"**."
     if not candidates_b:
-        return f"❌ Could not find any element matching **\"{element_b_name}\"**."
+        return f"❌ Could not find element **\"{element_b_name}\"**."
 
     el_a = candidates_a[0]
     el_b = candidates_b[0]
@@ -174,21 +294,17 @@ def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
     if el_a["id"] == el_b["id"]:
         return f"ℹ️ **\"{element_a_name}\"** and **\"{element_b_name}\"** resolved to the same record — no link needed."
 
-    # Get or create SAME_AS relationship type for this entity type
     rel_type_id = db.get_or_create_same_as_rel_type(el_a["entity_type_id"])
     if rel_type_id is None:
-        return "❌ Could not create a SAME_AS relationship type. Try creating it manually first."
+        return "❌ Could not create SAME_AS relationship type."
 
-    rel = db.create_element_relationship(
-        el_a["id"],
-        el_b["id"],
-        rel_type_id,
-        f'"{el_a["name"]}" and "{el_b["name"]}" refer to the same real-world entity and are flagged for deduplication.',
+    db.create_element_relationship(
+        el_a["id"], el_b["id"], rel_type_id,
+        f'"{el_a["name"]}" and "{el_b["name"]}" refer to the same real-world entity.',
     )
-
     return (
         f"🔗 **Linked \"{el_a['name']}\" ↔ \"{el_b['name']}\" via SAME_AS.**\n"
-        f"Both records are preserved. Use **merge** to consolidate them into one."
+        f"Both records preserved. Say **'merge {el_a['name']}'** to consolidate."
     )
 
 
@@ -197,48 +313,36 @@ def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
 def reconcile_entity_type_semantic(name: str, description: str) -> dict:
     embedding = db.embed(db._entity_embed_text(name, description))
     matches = db.semantic_search_entity_types(embedding, threshold=0.65, count=3)
-
     if not matches:
         return {"verdict": "new", "match": None, "similarity": 0.0}
-
     best = matches[0]
     sim = best.get("similarity", 0.0)
-
     if sim >= 0.90:
         return {"verdict": "use_existing", "match": best, "similarity": sim}
     elif sim >= 0.70:
         return {"verdict": "synonym", "match": best, "similarity": sim}
-    else:
-        return {"verdict": "new", "match": None, "similarity": sim}
+    return {"verdict": "new", "match": None, "similarity": sim}
 
 
 # ── Step B: Scoped element reconciliation ──────────────────────────────────────
 
 def reconcile_element_semantic(name: str, entity_type_id: int) -> dict:
     embedding = db.embed(name)
-    matches = db.semantic_search_elements_in_entity(
-        embedding, entity_type_id, threshold=0.70, count=5
-    )
-
+    matches = db.semantic_search_elements_in_entity(embedding, entity_type_id, threshold=0.70, count=5)
     if not matches:
         return {"verdict": "new", "match": None, "similarity": 0.0}
-
     best = matches[0]
     sim = best.get("similarity", 0.0)
-
     if sim >= 0.85:
         return {"verdict": "update", "match": best, "similarity": sim}
-    else:
-        return {"verdict": "new", "match": best, "similarity": sim}
+    return {"verdict": "new", "match": best, "similarity": sim}
 
 
 # ── Field enrichment ───────────────────────────────────────────────────────────
 
 FIELD_DESC_SYSTEM = """
-You are a business analyst documenting a knowledge graph.
-Given an element name, entity type, field name and value, write a concise
-business description (1-2 sentences).
-
+You are a business analyst. Given an element name, entity type, field name and value,
+write a concise business description (1-2 sentences).
 Return JSON: { "description": "<business description>" }
 """
 
@@ -247,10 +351,8 @@ def generate_field_description(
     field_name: str, field_value: Any, element_name: str, entity_type_name: str
 ) -> str:
     user_msg = (
-        f'Entity type: "{entity_type_name}"\n'
-        f'Element: "{element_name}"\n'
-        f'Field: "{field_name}"\n'
-        f"Value: {json.dumps(field_value)}"
+        f'Entity type: "{entity_type_name}"\nElement: "{element_name}"\n'
+        f'Field: "{field_name}"\nValue: {json.dumps(field_value)}'
     )
     result = _json_chat(FIELD_DESC_SYSTEM, user_msg)
     return result.get("description", f"The {field_name} of {element_name}.")
@@ -265,7 +367,6 @@ def enrich_fields(raw_fields: dict, element_name: str, entity_type_name: str) ->
         else:
             value = field_data
             desc = ""
-
         if not desc:
             desc = generate_field_description(field_name, value, element_name, entity_type_name)
         enriched[field_name] = {"value": value, "description": desc}
@@ -298,9 +399,12 @@ def answer_query(question: str, active_slice: dict) -> str:
 
 # ── Main orchestrator ──────────────────────────────────────────────────────────
 
-def process_input(user_text: str) -> dict:
+def process_input(user_text: str, chat_history: Optional[list[dict]] = None) -> dict:
     """
     Main entry point called by app.py.
+
+    chat_history: last N {"role","content"} turns from st.session_state.messages.
+                  Used for pronoun resolution, "actually…" corrections, etc.
 
     Returns:
     {
@@ -308,11 +412,13 @@ def process_input(user_text: str) -> dict:
       "pending_confirmation": bool,
       "message":              str,
       "query_answer":         str | None,
-      "mode":                 "merge" | "same_as" | "create" | "update" | "query" | "confirm",
+      "mode":                 str,
     }
     """
+    history = (chat_history or [])[-10:]  # Keep last 10 turns max
+
     light_ctx = _build_light_context()
-    plan = parse_intent(user_text, light_ctx)
+    plan = parse_intent(user_text, light_ctx, history)
     actions = plan.get("actions", [])
 
     result = {
@@ -331,14 +437,46 @@ def process_input(user_text: str) -> dict:
     for action in actions:
         atype = action.get("type")
 
-        # ── PRIORITY: Merge elements (Highlander) ──────────────────────────
-        if atype == "merge_elements":
+        # ── PRIORITY 1: Invert relationship ────────────────────────────────
+        if atype == "invert_relationship":
+            result["mode"] = "invert"
+            msg = handle_invert_relationship(
+                action.get("from_element", ""),
+                action.get("to_element", ""),
+                action.get("relationship_type", ""),
+            )
+            action["_executed"] = True
+            messages.append(msg)
+
+        # ── PRIORITY 2: Delete element ─────────────────────────────────────
+        elif atype == "delete_element":
+            result["mode"] = "delete"
+            msg = handle_delete_element(
+                action.get("name", ""),
+                action.get("entity_type", ""),
+            )
+            action["_executed"] = True
+            messages.append(msg)
+
+        # ── PRIORITY 3: Delete relationship ────────────────────────────────
+        elif atype == "delete_relationship":
+            result["mode"] = "delete"
+            msg = handle_delete_relationship(
+                action.get("from_element", ""),
+                action.get("to_element", ""),
+                action.get("relationship_type", ""),
+            )
+            action["_executed"] = True
+            messages.append(msg)
+
+        # ── PRIORITY 4: Merge elements ─────────────────────────────────────
+        elif atype == "merge_elements":
             result["mode"] = "merge"
             msg = handle_merge_elements(action.get("name", ""))
             action["_executed"] = True
             messages.append(msg)
 
-        # ── PRIORITY: Link SAME_AS ─────────────────────────────────────────
+        # ── PRIORITY 5: Link SAME_AS ───────────────────────────────────────
         elif atype == "link_same_as":
             result["mode"] = "same_as"
             msg = handle_link_same_as(
@@ -360,7 +498,7 @@ def process_input(user_text: str) -> dict:
             result["query_answer"] = answer
             messages.append(f"**Answer:** {answer}")
 
-        # ── Create Entity Type — Step A ─────────────────────────────────────
+        # ── Create Entity Type — Step A ────────────────────────────────────
         elif atype == "create_entity_type":
             name = action["name"]
             description = action.get("description", "")
@@ -372,7 +510,7 @@ def process_input(user_text: str) -> dict:
                 action["_used_existing"] = existing
                 messages.append(
                     f"ℹ️ Using existing entity type **\"{existing['name']}\"** "
-                    f"({check['similarity']:.0%} match) — no duplicate created."
+                    f"({check['similarity']:.0%} match)."
                 )
             elif check["verdict"] == "synonym":
                 existing = check["match"]
@@ -381,7 +519,7 @@ def process_input(user_text: str) -> dict:
                 action["_reconcile"] = check
                 messages.append(
                     f"🤔 Found similar category **\"{existing['name']}\"** ({check['similarity']:.0%}). "
-                    f"Reply **'yes, use it'** to reuse or **'no, create new'** to proceed."
+                    f"Reply **'yes, use it'** or **'no, create new'**."
                 )
             else:
                 entity = db.create_entity_type(name, description)
@@ -394,16 +532,13 @@ def process_input(user_text: str) -> dict:
             name = action["name"]
             from_id = entity_type_cache.get(action.get("from_entity_type", "").lower())
             to_id = entity_type_cache.get(action.get("to_entity_type", "").lower())
-
             if from_id is None or to_id is None:
                 messages.append(
                     f"❌ Entity types **\"{action.get('from_entity_type')}\"** or "
                     f"**\"{action.get('to_entity_type')}\"** not found. Create them first."
                 )
             else:
-                rel = db.create_relationship_type(
-                    name, action["description"], from_id, to_id
-                )
+                rel = db.create_relationship_type(name, action["description"], from_id, to_id)
                 action["_created"] = rel
                 messages.append(
                     f"✅ Created relationship type **\"{name}\"** "
@@ -415,11 +550,8 @@ def process_input(user_text: str) -> dict:
         elif atype in ("create_element", "update_element"):
             entity_type_name = action.get("entity_type", "")
             entity_type_id = entity_type_cache.get(entity_type_name.lower())
-
             if entity_type_id is None:
-                messages.append(
-                    f"❌ Entity type **\"{entity_type_name}\"** not found. Create it first."
-                )
+                messages.append(f"❌ Entity type **\"{entity_type_name}\"** not found. Create it first.")
                 continue
 
             element_name = action["name"]
@@ -431,14 +563,12 @@ def process_input(user_text: str) -> dict:
                 matched_el = check["match"]
                 element_id = matched_el["id"]
                 current_fields = matched_el.get("fields") or {}
-
                 enriched_new, new_keys = compute_update_delta(
                     current_fields, raw_fields, element_name, entity_type_name
                 )
                 updated = db.update_element_fields(element_id, enriched_new)
                 action["_updated"] = updated
                 action["_new_keys"] = new_keys
-
                 sim_pct = f"{check['similarity']:.0%}"
                 if new_keys:
                     key_list = ", ".join(f"`{k}`" for k in new_keys)
@@ -456,7 +586,6 @@ def process_input(user_text: str) -> dict:
                 enriched_fields = enrich_fields(raw_fields, element_name, entity_type_name)
                 element = db.create_element(element_name, entity_type_id, enriched_fields)
                 action["_created"] = element
-
                 field_list = "\n".join(
                     f"  - **{k}**: `{v['value']}` — {v['description']}"
                     for k, v in enriched_fields.items()
@@ -465,8 +594,7 @@ def process_input(user_text: str) -> dict:
                 if check["match"]:
                     hint = (
                         f"\n💡 **\"{check['match']['name']}\"** is somewhat similar "
-                        f"({check['similarity']:.0%}). Say **'merge {element_name}'** "
-                        f"or **'link as SAME_AS'** if they are the same entity."
+                        f"({check['similarity']:.0%}). Say **'merge {element_name}'** if same entity."
                     )
                 messages.append(
                     f"✅ Created **\"{element_name}\"** (type: {entity_type_name}).\n"
@@ -474,24 +602,19 @@ def process_input(user_text: str) -> dict:
                     + hint
                 )
 
-        # ── Create Element Relationship ────────────────────────────────────
+        # ── Create Element Relationship ─────────────────────────────────────
         elif atype == "create_element_relationship":
             all_elements = {e["name"].lower(): e["id"] for e in db.list_elements()}
             rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types()}
-
             from_id = all_elements.get(action.get("from_element", "").lower())
             to_id = all_elements.get(action.get("to_element", "").lower())
             rel_id = rel_map.get(action.get("relationship_type", "").lower())
-
             if from_id is None or to_id is None or rel_id is None:
                 messages.append(
-                    "❌ Could not resolve elements or relationship type. "
-                    "Ensure they all exist first."
+                    "❌ Could not resolve elements or relationship type. Ensure they all exist first."
                 )
             else:
-                rel = db.create_element_relationship(
-                    from_id, to_id, rel_id, action["description"]
-                )
+                rel = db.create_element_relationship(from_id, to_id, rel_id, action["description"])
                 action["_created"] = rel
                 messages.append(
                     f"✅ Linked **\"{action['from_element']}\"** → **\"{action['to_element']}\"** "

@@ -1,13 +1,14 @@
 """
 database.py — Supabase interaction layer for Ramen.
 
-Handles all CRUD operations across the 4 tables.
-Embeddings (text-embedding-3-small) are generated and stored for every
-entity type and element to enable high-performance scoped semantic search.
-
-Highlander merge: merge_elements_by_name() finds all elements matching a name,
-picks the oldest as Survivor, deep-merges all fields, retargets relationships,
-and deletes the duplicates. There can be only one.
+Operations:
+  - CRUD for ontology_entities, ontology_relationships, elements, element_relationships
+  - Embedding generation (text-embedding-3-small) stored on every write
+  - Semantic search (pgvector RPC, with fallback)
+  - Highlander merge: merge_elements_by_name()
+  - Deletion: delete_element(), delete_relationship()
+  - Inversion: invert_relationship()
+  - Implicit name-based resolution — callers never need raw IDs
 """
 
 import os
@@ -96,7 +97,6 @@ def semantic_search_entity_types(
     threshold: float = 0.70,
     count: int = 5,
 ) -> list[dict]:
-    """Cosine similarity search over ontology_entities. Falls back to [] on error."""
     client = get_client()
     try:
         res = client.rpc(
@@ -139,10 +139,6 @@ def create_relationship_type(
 
 
 def get_or_create_same_as_rel_type(entity_type_id: int) -> Optional[int]:
-    """
-    Ensure a self-referential SAME_AS relationship type exists for the given entity type.
-    Returns its id, or None on failure.
-    """
     rel_types = list_relationship_types()
     for r in rel_types:
         if r["name"].upper() == "SAME_AS" and r.get("from_entity_type_id") == entity_type_id:
@@ -150,7 +146,7 @@ def get_or_create_same_as_rel_type(entity_type_id: int) -> Optional[int]:
     try:
         rel = create_relationship_type(
             "SAME_AS",
-            "Marks two elements as referring to the same real-world entity, flagging them for future deduplication.",
+            "Marks two elements as referring to the same real-world entity.",
             entity_type_id,
             entity_type_id,
         )
@@ -171,10 +167,6 @@ def list_elements(entity_type_id: Optional[int] = None) -> list[dict]:
 
 
 def create_element(name: str, entity_type_id: int, fields: dict) -> dict:
-    """
-    `fields` structure:
-        { "field_name": { "value": <any>, "description": "<business description>" }, ... }
-    """
     client = get_client()
     embedding = embed(_element_embed_text(name, fields))
     res = (
@@ -193,13 +185,7 @@ def create_element(name: str, entity_type_id: int, fields: dict) -> dict:
 
 
 def update_element_fields(element_id: int, new_metadata: dict) -> dict:
-    """
-    Deep-merge new_metadata into the existing fields JSONB column.
-    - New keys are added.
-    - Existing keys are NEVER overwritten.
-    - Missing descriptions are enriched from new_metadata.
-    - Embedding is regenerated after the merge.
-    """
+    """Deep-merge: new keys added, existing keys never overwritten."""
     existing = get_element(element_id)
     if not existing:
         return {}
@@ -240,17 +226,28 @@ def get_element(element_id: int) -> Optional[dict]:
     return res.data[0] if res.data else None
 
 
-def find_elements_by_name(name: str, threshold: float = 0.78) -> list[dict]:
+def delete_element(element_id: int) -> dict:
     """
-    Find elements matching a name using two strategies:
-    1. ILIKE substring match (fast, exact-ish)
-    2. Embedding similarity fallback across all elements
-
-    Returns all candidates regardless of entity type.
+    Delete an element and all its relationships (both directions).
+    Returns { deleted: bool, id: int }
     """
     client = get_client()
+    # Cascade: remove all relationships involving this element first
+    try:
+        client.table("element_relationships").delete().eq("from_element_id", element_id).execute()
+        client.table("element_relationships").delete().eq("to_element_id", element_id).execute()
+    except Exception:
+        pass
+    client.table("elements").delete().eq("id", element_id).execute()
+    return {"deleted": True, "id": element_id}
 
-    # Strategy 1: substring match
+
+def find_elements_by_name(name: str, threshold: float = 0.78) -> list[dict]:
+    """
+    Find elements by name: ILIKE first, embedding fallback.
+    Returns all matches regardless of entity type.
+    """
+    client = get_client()
     res = (
         client.table("elements")
         .select("id,name,entity_type_id,fields,created_at")
@@ -259,7 +256,6 @@ def find_elements_by_name(name: str, threshold: float = 0.78) -> list[dict]:
     )
     results = res.data or []
 
-    # Strategy 2: embedding fallback if ILIKE found nothing
     if not results:
         query_embedding = embed(name)
         try:
@@ -280,7 +276,6 @@ def semantic_search_elements_in_entity(
     threshold: float = 0.70,
     count: int = 5,
 ) -> list[dict]:
-    """Scoped cosine similarity search within a specific entity type."""
     client = get_client()
     try:
         res = client.rpc(
@@ -300,11 +295,6 @@ def semantic_search_elements_in_entity(
 # ── Highlander Merge ───────────────────────────────────────────────────────────
 
 def _deep_merge_fields(base: dict, incoming: dict) -> dict:
-    """
-    Non-destructive deep merge.
-    - New keys from incoming are added to base.
-    - Existing keys in base are kept; only missing sub-keys are filled.
-    """
     merged = dict(base)
     for key, val in incoming.items():
         if key not in merged:
@@ -319,73 +309,43 @@ def _deep_merge_fields(base: dict, incoming: dict) -> dict:
 def merge_elements_by_name(name: str, similarity_threshold: float = 0.78) -> dict:
     """
     Highlander Pattern — there can be only one.
-
-    1. Find ALL elements whose name matches `name` (ILIKE + embedding fallback).
-    2. Pick the oldest (lowest created_at) as the Survivor.
-    3. Deep-merge all duplicate fields into the Survivor (non-destructive).
-    4. Retarget all element_relationships from duplicates → Survivor.
-    5. Delete duplicates.
-    6. Regenerate Survivor's embedding with enriched data.
-
-    Returns a summary dict with merged/survivor/deleted info.
+    Finds all elements matching `name`, picks oldest as Survivor,
+    deep-merges all fields, retargets relationships, deletes duplicates.
     """
     candidates = find_elements_by_name(name, threshold=similarity_threshold)
 
     if not candidates:
-        return {
-            "merged": False,
-            "reason": f"No elements found matching \"{name}\".",
-            "candidates": [],
-        }
+        return {"merged": False, "reason": f'No elements found matching "{name}".', "candidates": []}
 
     if len(candidates) == 1:
         return {
             "merged": False,
-            "reason": f"Only one element found matching \"{name}\" — nothing to merge.",
+            "reason": f'Only one element found matching "{name}" — nothing to merge.',
             "candidates": candidates,
             "survivor": candidates[0],
         }
 
-    # Sort by created_at ascending → oldest first = Survivor
     candidates_sorted = sorted(candidates, key=lambda x: x.get("created_at") or "")
     survivor = candidates_sorted[0]
     duplicates = candidates_sorted[1:]
 
-    # Merge all fields into the survivor's field set
     merged_fields = dict(survivor.get("fields") or {})
     for dup in duplicates:
-        dup_fields = dup.get("fields") or {}
-        merged_fields = _deep_merge_fields(merged_fields, dup_fields)
+        merged_fields = _deep_merge_fields(merged_fields, dup.get("fields") or {})
 
     new_embedding = embed(_element_embed_text(survivor["name"], merged_fields))
-
     client = get_client()
     dup_ids = [d["id"] for d in duplicates]
 
-    # Retarget relationships: from_element_id
     for dup_id in dup_ids:
         try:
-            client.table("element_relationships").update(
-                {"from_element_id": survivor["id"]}
-            ).eq("from_element_id", dup_id).execute()
+            client.table("element_relationships").update({"from_element_id": survivor["id"]}).eq("from_element_id", dup_id).execute()
+            client.table("element_relationships").update({"to_element_id": survivor["id"]}).eq("to_element_id", dup_id).execute()
         except Exception:
             pass
 
-    # Retarget relationships: to_element_id
-    for dup_id in dup_ids:
-        try:
-            client.table("element_relationships").update(
-                {"to_element_id": survivor["id"]}
-            ).eq("to_element_id", dup_id).execute()
-        except Exception:
-            pass
+    client.table("elements").update({"fields": merged_fields, "embedding": new_embedding}).eq("id", survivor["id"]).execute()
 
-    # Update survivor with merged fields + fresh embedding
-    client.table("elements").update(
-        {"fields": merged_fields, "embedding": new_embedding}
-    ).eq("id", survivor["id"]).execute()
-
-    # Delete duplicates
     for dup_id in dup_ids:
         client.table("elements").delete().eq("id", dup_id).execute()
 
@@ -429,6 +389,119 @@ def create_element_relationship(
     return res.data[0] if res.data else {}
 
 
+def find_relationships_between(
+    element_a_id: int,
+    element_b_id: int,
+    rel_type_id: Optional[int] = None,
+) -> list[dict]:
+    """
+    Return all relationships between two elements in either direction.
+    """
+    client = get_client()
+    results = []
+    for from_id, to_id in [(element_a_id, element_b_id), (element_b_id, element_a_id)]:
+        q = (
+            client.table("element_relationships")
+            .select("*")
+            .eq("from_element_id", from_id)
+            .eq("to_element_id", to_id)
+        )
+        if rel_type_id:
+            q = q.eq("relationship_type_id", rel_type_id)
+        res = q.execute()
+        results.extend(res.data or [])
+    return results
+
+
+def delete_relationship(
+    from_element_id: int,
+    to_element_id: int,
+    rel_type_id: Optional[int] = None,
+) -> dict:
+    """
+    Delete element relationships from from_element → to_element.
+    If rel_type_id provided, only that relationship type is deleted.
+    Returns { deleted: bool, count: int }.
+    """
+    client = get_client()
+    q = (
+        client.table("element_relationships")
+        .select("id")
+        .eq("from_element_id", from_element_id)
+        .eq("to_element_id", to_element_id)
+    )
+    if rel_type_id:
+        q = q.eq("relationship_type_id", rel_type_id)
+    res = q.execute()
+    rows = res.data or []
+
+    if not rows:
+        return {"deleted": False, "count": 0, "reason": "No matching relationship found."}
+
+    for row in rows:
+        client.table("element_relationships").delete().eq("id", row["id"]).execute()
+
+    return {"deleted": True, "count": len(rows)}
+
+
+def invert_relationship(
+    from_element_id: int,
+    to_element_id: int,
+    rel_type_id: Optional[int] = None,
+) -> dict:
+    """
+    Find the relationship A→B, delete it, recreate it as B→A.
+    Returns { inverted: bool, old_rel, new_rel }.
+    """
+    client = get_client()
+    q = (
+        client.table("element_relationships")
+        .select("*")
+        .eq("from_element_id", from_element_id)
+        .eq("to_element_id", to_element_id)
+    )
+    if rel_type_id:
+        q = q.eq("relationship_type_id", rel_type_id)
+    res = q.execute()
+    existing = res.data or []
+
+    if not existing:
+        # Check if it's already inverted
+        q2 = (
+            client.table("element_relationships")
+            .select("*")
+            .eq("from_element_id", to_element_id)
+            .eq("to_element_id", from_element_id)
+        )
+        if rel_type_id:
+            q2 = q2.eq("relationship_type_id", rel_type_id)
+        res2 = q2.execute()
+        if res2.data:
+            return {
+                "inverted": False,
+                "reason": "Relationship already goes in the requested direction.",
+                "existing": res2.data[0],
+            }
+        return {"inverted": False, "reason": "No relationship found between these elements.", "existing": None}
+
+    old_rel = existing[0]
+    original_desc = old_rel.get("description", "")
+    used_rel_type_id = old_rel["relationship_type_id"]
+
+    # Delete the old relationship
+    client.table("element_relationships").delete().eq("id", old_rel["id"]).execute()
+
+    # Recreate in opposite direction
+    new_rel = create_element_relationship(
+        to_element_id,
+        from_element_id,
+        used_rel_type_id,
+        f"[Inverted] {original_desc}".strip(),
+    )
+
+    return {"inverted": True, "old_rel": old_rel, "new_rel": new_rel}
+
+
 # ── Graph helpers ──────────────────────────────────────────────────────────────
 
 def get_full_graph() -> dict:
@@ -442,7 +515,4 @@ def get_full_graph() -> dict:
 
 def get_active_slice(entity_type_id: int, similar_elements: list[dict]) -> dict:
     entity = get_entity_type(entity_type_id)
-    return {
-        "matched_entity_type": entity,
-        "similar_elements": similar_elements,
-    }
+    return {"matched_entity_type": entity, "similar_elements": similar_elements}

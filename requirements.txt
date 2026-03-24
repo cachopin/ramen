@@ -1,0 +1,10 @@
+streamlit
+llama-index
+llama-index-llms-openai
+llama-index-embeddings-openai
+supabase
+python-dotenv
+openai
+pyvis
+networkx
+pandas

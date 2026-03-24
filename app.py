@@ -202,6 +202,8 @@ def _mode_badge(mode: str) -> str:
         "update":  "🔵 UPDATE",
         "merge":   "⚡ MERGE (Highlander)",
         "same_as": "🔗 SAME_AS LINKED",
+        "delete":  "🗑 DELETE",
+        "invert":  "🔀 RELATIONSHIP INVERTED",
         "query":   "🟡 QUERY",
         "confirm": "🟠 AWAITING CONFIRMATION",
     }
@@ -237,7 +239,9 @@ with chat_col:
 
         with st.spinner("Ramen is thinking…"):
             try:
-                result = brain.process_input(user_input)
+                # Pass all messages except the one just appended (that's the current input)
+                history = st.session_state.messages[:-1]
+                result = brain.process_input(user_input, chat_history=history)
                 st.session_state.last_result = result
                 st.session_state.pending_confirmation = result.get(
                     "pending_confirmation", False

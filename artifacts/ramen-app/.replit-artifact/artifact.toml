@@ -1,0 +1,22 @@
+kind = "web"
+previewPath = "/"
+title = "Ramen"
+version = "1.0.0"
+id = "artifacts/ramen-app"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 5000
+
+[services.development]
+run = "streamlit run /home/runner/workspace/app.py --server.port 5000"
+
+[services.env]
+PORT = "5000"
+BASE_PATH = "/"

@@ -118,7 +118,41 @@ END;
 $$;
 
 
--- 6b. match_elements_within_entity
+-- 6b. match_elements_global
+--     Un-scoped cosine similarity search across ALL elements.
+--     Used as fallback when ILIKE finds no name matches (e.g. fuzzy merge).
+CREATE OR REPLACE FUNCTION match_elements_global(
+    query_embedding vector(1536),
+    match_threshold float,
+    match_count     int
+)
+RETURNS TABLE (
+    id             bigint,
+    name           text,
+    entity_type_id bigint,
+    fields         jsonb,
+    similarity     float
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RETURN QUERY
+    SELECT
+        e.id,
+        e.name,
+        e.entity_type_id,
+        e.fields,
+        1 - (e.embedding <=> query_embedding) AS similarity
+    FROM elements e
+    WHERE e.embedding IS NOT NULL
+      AND 1 - (e.embedding <=> query_embedding) > match_threshold
+    ORDER BY e.embedding <=> query_embedding
+    LIMIT match_count;
+END;
+$$;
+
+
+-- 6c. match_elements_within_entity
 --     Scoped cosine similarity search — ONLY within a specific entity type.
 --     This is the key function for the Two-Step Reconciliation Funnel.
 CREATE OR REPLACE FUNCTION match_elements_within_entity(

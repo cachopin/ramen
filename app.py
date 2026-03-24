@@ -198,9 +198,11 @@ def render_graph_visual(graph: dict):
 
 def _mode_badge(mode: str) -> str:
     badges = {
-        "create": "🟢 INSERT",
-        "update": "🔵 UPDATE",
-        "query":  "🟡 QUERY",
+        "create":  "🟢 INSERT",
+        "update":  "🔵 UPDATE",
+        "merge":   "⚡ MERGE (Highlander)",
+        "same_as": "🔗 SAME_AS LINKED",
+        "query":   "🟡 QUERY",
         "confirm": "🟠 AWAITING CONFIRMATION",
     }
     return badges.get(mode, "")

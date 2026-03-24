@@ -1,14 +1,16 @@
 """
 brain.py — LlamaIndex + GPT-4o reasoning engine for Ramen.
 
-Two-Step Reconciliation Funnel:
-  Step A (Ontology Check): Embedding search on entity types.
-    >0.90 → use existing   |   0.70–0.90 → ask user   |   <0.70 → create new
-  Step B (Scoped Element Search): Embedding search within the locked entity type.
-    >0.85 → UPDATE MODE    |   <0.85 → INSERT
+Priority intents (handled before anything else):
+  1. merge_elements  → Highlander pattern: find by name, merge, delete duplicates.
+  2. link_same_as    → Find two elements by name, create a SAME_AS relationship.
 
-Context Optimization: the LLM only sees the "Active Slice" — the matched
-entity type + top-k similar elements — not the full graph JSON.
+Two-Step Reconciliation Funnel (for create/update):
+  Step A (Ontology):  embedding search — >0.90 reuse | 0.70–0.90 ask | <0.70 new
+  Step B (Elements):  scoped embedding search — >0.85 UPDATE | <0.85 INSERT
+
+Context: LLM only sees a light "Active Slice", never the full graph dump.
+Response style: action first, explanation second.
 """
 
 import os
@@ -19,6 +21,7 @@ from llama_index.llms.openai import OpenAI
 from llama_index.core.llms import ChatMessage
 
 import database as db
+
 
 # ── LLM ────────────────────────────────────────────────────────────────────────
 
@@ -52,20 +55,30 @@ def _json_chat(system: str, user: str) -> Any:
 
 PLANNER_SYSTEM = """
 You are the reasoning engine for "Ramen", a Knowledge State Machine.
-Ramen has two levels:
 
 ONTOLOGY LEVEL:
-  - Entity Types  (e.g. "Legal Power", "Real Estate Asset") — each needs a description
+  - Entity Types  (e.g. "Real Estate Asset") — each needs a description
   - Relationship Types (e.g. "OWNED_BY", "SAME_AS") — each needs a description + from/to entity type names
 
 ELEMENT LEVEL:
-  - Elements — specific records (e.g. "Paco's Power of Attorney") belonging to an Entity Type
-  - Each element has flexible fields; every field MUST have "value" AND "description"
+  - Elements — specific records belonging to an Entity Type
+  - Each element field MUST have "value" AND "description"
   - Element Relationships — links between two elements via a Relationship Type
 
-Parse the user's input and return a JSON object: { "actions": [...] }
+Parse the user's input and return: { "actions": [...] }
+
+Priority: if the user says "merge", "combine", "deduplicate", or "they are the same",
+emit a merge_elements or link_same_as action FIRST before any other actions.
 
 Allowed action types:
+  { "type": "merge_elements",          "name": str }
+    → Use when user says merge/combine/deduplicate elements with the same or similar name.
+      `name` is the element name to search for.
+
+  { "type": "link_same_as",            "element_a": str, "element_b": str }
+    → Use when user says two different-named elements are the same thing.
+      Creates a SAME_AS relationship between them without deleting either.
+
   { "type": "create_entity_type",      "name": str, "description": str }
   { "type": "create_relationship_type","name": str, "description": str,
     "from_entity_type": str, "to_entity_type": str }
@@ -79,16 +92,14 @@ Allowed action types:
   { "type": "unknown", "message": str }
 
 Rules:
-- ALL descriptions are MANDATORY. Never leave them null or empty.
+- ALL descriptions are MANDATORY. Never null or empty.
 - Generate business descriptions for any field the user didn't describe.
-- Emit ONLY JSON. No markdown fences. No extra text.
+- NEVER ask for element IDs. Use names; the system resolves them.
+- Emit ONLY JSON. No markdown. No extra text.
 """
 
+
 def parse_intent(user_text: str, light_context: dict) -> dict:
-    """
-    Light context contains only entity/relationship type names — not the full graph.
-    This keeps the prompt small and focused.
-    """
     context = (
         f"Known entity types: {light_context.get('entity_type_names', [])}\n"
         f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
@@ -109,17 +120,82 @@ def _build_light_context() -> dict:
     }
 
 
-# ── Step A: Ontology reconciliation via embeddings ─────────────────────────────
+# ── Priority Action: Highlander Merge ─────────────────────────────────────────
 
-def reconcile_entity_type_semantic(
-    name: str, description: str
-) -> dict:
+def handle_merge_elements(name: str) -> str:
     """
-    Returns:
-      { verdict: "use_existing"|"synonym"|"new", match: <entity dict or None>, similarity: float }
+    Execute the Highlander merge for elements matching `name`.
+    Returns a formatted chat message.
     """
+    result = db.merge_elements_by_name(name)
+
+    if not result["merged"]:
+        reason = result.get("reason", "Unknown error.")
+        candidates = result.get("candidates", [])
+        if candidates:
+            names = ", ".join(f'"{c["name"]}"' for c in candidates)
+            return (
+                f"ℹ️ Found {len(candidates)} element(s) matching **\"{name}\"** ({names}) "
+                f"but could not merge: {reason}"
+            )
+        return f"❌ {reason}"
+
+    survivor = result["survivor"]
+    deleted = result.get("deleted_names", [])
+    deleted_fmt = ", ".join(f'"{d}"' for d in deleted)
+    field_count = result.get("total_fields_after_merge", 0)
+
+    return (
+        f"⚡ **Merged {result['merged_count']} duplicate(s) into \"{survivor['name']}\".**\n"
+        f"Removed: {deleted_fmt}\n"
+        f"Survivor now has **{field_count} field(s)** with all data consolidated.\n"
+        f"All relationships have been retargeted to the survivor."
+    )
+
+
+# ── Priority Action: Link SAME_AS ─────────────────────────────────────────────
+
+def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
+    """
+    Find both elements by name and link them with a SAME_AS relationship.
+    Returns a formatted chat message.
+    """
+    candidates_a = db.find_elements_by_name(element_a_name)
+    candidates_b = db.find_elements_by_name(element_b_name)
+
+    if not candidates_a:
+        return f"❌ Could not find any element matching **\"{element_a_name}\"**."
+    if not candidates_b:
+        return f"❌ Could not find any element matching **\"{element_b_name}\"**."
+
+    el_a = candidates_a[0]
+    el_b = candidates_b[0]
+
+    if el_a["id"] == el_b["id"]:
+        return f"ℹ️ **\"{element_a_name}\"** and **\"{element_b_name}\"** resolved to the same record — no link needed."
+
+    # Get or create SAME_AS relationship type for this entity type
+    rel_type_id = db.get_or_create_same_as_rel_type(el_a["entity_type_id"])
+    if rel_type_id is None:
+        return "❌ Could not create a SAME_AS relationship type. Try creating it manually first."
+
+    rel = db.create_element_relationship(
+        el_a["id"],
+        el_b["id"],
+        rel_type_id,
+        f'"{el_a["name"]}" and "{el_b["name"]}" refer to the same real-world entity and are flagged for deduplication.',
+    )
+
+    return (
+        f"🔗 **Linked \"{el_a['name']}\" ↔ \"{el_b['name']}\" via SAME_AS.**\n"
+        f"Both records are preserved. Use **merge** to consolidate them into one."
+    )
+
+
+# ── Step A: Ontology reconciliation ───────────────────────────────────────────
+
+def reconcile_entity_type_semantic(name: str, description: str) -> dict:
     embedding = db.embed(db._entity_embed_text(name, description))
-    # Search with a low threshold to capture synonyms too
     matches = db.semantic_search_entity_types(embedding, threshold=0.65, count=3)
 
     if not matches:
@@ -136,15 +212,9 @@ def reconcile_entity_type_semantic(
         return {"verdict": "new", "match": None, "similarity": sim}
 
 
-# ── Step B: Scoped element reconciliation via embeddings ───────────────────────
+# ── Step B: Scoped element reconciliation ──────────────────────────────────────
 
-def reconcile_element_semantic(
-    name: str, entity_type_id: int
-) -> dict:
-    """
-    Returns:
-      { verdict: "update"|"new", match: <element dict or None>, similarity: float }
-    """
+def reconcile_element_semantic(name: str, entity_type_id: int) -> dict:
     embedding = db.embed(name)
     matches = db.semantic_search_elements_in_entity(
         embedding, entity_type_id, threshold=0.70, count=5
@@ -162,21 +232,19 @@ def reconcile_element_semantic(
         return {"verdict": "new", "match": best, "similarity": sim}
 
 
-# ── Field description generator ────────────────────────────────────────────────
+# ── Field enrichment ───────────────────────────────────────────────────────────
 
 FIELD_DESC_SYSTEM = """
 You are a business analyst documenting a knowledge graph.
-Given an element name, its entity type, and a field name + value, write a concise
-business description (1-2 sentences) explaining what this field represents.
+Given an element name, entity type, field name and value, write a concise
+business description (1-2 sentences).
 
 Return JSON: { "description": "<business description>" }
 """
 
+
 def generate_field_description(
-    field_name: str,
-    field_value: Any,
-    element_name: str,
-    entity_type_name: str,
+    field_name: str, field_value: Any, element_name: str, entity_type_name: str
 ) -> str:
     user_msg = (
         f'Entity type: "{entity_type_name}"\n'
@@ -188,10 +256,7 @@ def generate_field_description(
     return result.get("description", f"The {field_name} of {element_name}.")
 
 
-def enrich_fields(
-    raw_fields: dict, element_name: str, entity_type_name: str
-) -> dict:
-    """Ensure every field has both 'value' and a non-empty 'description'."""
+def enrich_fields(raw_fields: dict, element_name: str, entity_type_name: str) -> dict:
     enriched = {}
     for field_name, field_data in raw_fields.items():
         if isinstance(field_data, dict):
@@ -202,22 +267,14 @@ def enrich_fields(
             desc = ""
 
         if not desc:
-            desc = generate_field_description(
-                field_name, value, element_name, entity_type_name
-            )
+            desc = generate_field_description(field_name, value, element_name, entity_type_name)
         enriched[field_name] = {"value": value, "description": desc}
     return enriched
 
 
-# ── Update mode: detect new fields and enrich ──────────────────────────────────
-
 def compute_update_delta(
     current_fields: dict, new_fields: dict, element_name: str, entity_type_name: str
 ) -> tuple[dict, list[str]]:
-    """
-    Compare current vs new fields.
-    Returns (enriched_new_fields, list_of_new_key_names).
-    """
     enriched = enrich_fields(new_fields, element_name, entity_type_name)
     new_keys = [k for k in enriched if k not in current_fields]
     return enriched, new_keys
@@ -227,8 +284,9 @@ def compute_update_delta(
 
 QUERY_SYSTEM = """
 You are a knowledge graph analyst for "Ramen". Answer the user's question
-using the provided graph data. Be concise and use plain business language.
+using the provided data. Be concise and use plain business language.
 """
+
 
 def answer_query(question: str, active_slice: dict) -> str:
     user_msg = (
@@ -246,11 +304,11 @@ def process_input(user_text: str) -> dict:
 
     Returns:
     {
-      "actions":              list of executed/attempted actions,
+      "actions":              list,
       "pending_confirmation": bool,
-      "message":              str — human-readable chat reply,
+      "message":              str,
       "query_answer":         str | None,
-      "mode":                 "create" | "update" | "query" | "confirm",
+      "mode":                 "merge" | "same_as" | "create" | "update" | "query" | "confirm",
     }
     """
     light_ctx = _build_light_context()
@@ -269,25 +327,37 @@ def process_input(user_text: str) -> dict:
     entity_type_cache: dict[str, int] = {
         e["name"].lower(): e["id"] for e in db.list_entity_types()
     }
-    entity_name_cache: dict[int, str] = {
-        v: k for k, v in entity_type_cache.items()
-    }
 
     for action in actions:
         atype = action.get("type")
 
-        # ── Query ──────────────────────────────────────────────────────────────
-        if atype == "query":
-            question = action.get("question", user_text)
-            # Use a light slice for queries: just entity types + recent elements
+        # ── PRIORITY: Merge elements (Highlander) ──────────────────────────
+        if atype == "merge_elements":
+            result["mode"] = "merge"
+            msg = handle_merge_elements(action.get("name", ""))
+            action["_executed"] = True
+            messages.append(msg)
+
+        # ── PRIORITY: Link SAME_AS ─────────────────────────────────────────
+        elif atype == "link_same_as":
+            result["mode"] = "same_as"
+            msg = handle_link_same_as(
+                action.get("element_a", ""),
+                action.get("element_b", ""),
+            )
+            action["_executed"] = True
+            messages.append(msg)
+
+        # ── Query ──────────────────────────────────────────────────────────
+        elif atype == "query":
+            result["mode"] = "query"
             slice_data = {
                 "entity_types": db.list_entity_types(),
                 "relationship_types": db.list_relationship_types(),
                 "elements": db.list_elements()[:30],
             }
-            answer = answer_query(question, slice_data)
+            answer = answer_query(action.get("question", user_text), slice_data)
             result["query_answer"] = answer
-            result["mode"] = "query"
             messages.append(f"**Answer:** {answer}")
 
         # ── Create Entity Type — Step A ─────────────────────────────────────
@@ -298,31 +368,26 @@ def process_input(user_text: str) -> dict:
 
             if check["verdict"] == "use_existing":
                 existing = check["match"]
+                entity_type_cache[name.lower()] = existing["id"]
                 action["_used_existing"] = existing
                 messages.append(
                     f"ℹ️ Using existing entity type **\"{existing['name']}\"** "
-                    f"(similarity {check['similarity']:.0%}) instead of creating a duplicate."
+                    f"({check['similarity']:.0%} match) — no duplicate created."
                 )
-                # Update cache in case downstream actions need the id
-                entity_type_cache[name.lower()] = existing["id"]
-
             elif check["verdict"] == "synonym":
                 existing = check["match"]
                 result["pending_confirmation"] = True
                 result["mode"] = "confirm"
                 action["_reconcile"] = check
                 messages.append(
-                    f"🤔 I found a similar category: **\"{existing['name']}\"** "
-                    f"(similarity {check['similarity']:.0%}). Should I use it instead? "
-                    f"Reply **'yes, use it'** or **'no, create new'**."
+                    f"🤔 Found similar category **\"{existing['name']}\"** ({check['similarity']:.0%}). "
+                    f"Reply **'yes, use it'** to reuse or **'no, create new'** to proceed."
                 )
             else:
                 entity = db.create_entity_type(name, description)
                 action["_created"] = entity
                 entity_type_cache[name.lower()] = entity["id"]
-                messages.append(
-                    f"✅ Created entity type **\"{name}\"**.\n> {description}"
-                )
+                messages.append(f"✅ Created entity type **\"{name}\"**.\n> {description}")
 
         # ── Create Relationship Type ────────────────────────────────────────
         elif atype == "create_relationship_type":
@@ -332,8 +397,8 @@ def process_input(user_text: str) -> dict:
 
             if from_id is None or to_id is None:
                 messages.append(
-                    f"❌ Could not find entity types **\"{action.get('from_entity_type')}\"** "
-                    f"or **\"{action.get('to_entity_type')}\"**. Create them first."
+                    f"❌ Entity types **\"{action.get('from_entity_type')}\"** or "
+                    f"**\"{action.get('to_entity_type')}\"** not found. Create them first."
                 )
             else:
                 rel = db.create_relationship_type(
@@ -346,7 +411,7 @@ def process_input(user_text: str) -> dict:
                     f"> {action['description']}"
                 )
 
-        # ── Create / Update Element — Steps B ─────────────────────────────
+        # ── Create / Update Element — Step B ───────────────────────────────
         elif atype in ("create_element", "update_element"):
             entity_type_name = action.get("entity_type", "")
             entity_type_id = entity_type_cache.get(entity_type_name.lower())
@@ -359,12 +424,9 @@ def process_input(user_text: str) -> dict:
 
             element_name = action["name"]
             raw_fields = action.get("fields", {})
-
-            # Step B — scoped semantic search
             check = reconcile_element_semantic(element_name, entity_type_id)
 
             if check["verdict"] == "update":
-                # ── UPDATE MODE ─────────────────────────────────────────────
                 result["mode"] = "update"
                 matched_el = check["match"]
                 element_id = matched_el["id"]
@@ -381,18 +443,15 @@ def process_input(user_text: str) -> dict:
                 if new_keys:
                     key_list = ", ".join(f"`{k}`" for k in new_keys)
                     messages.append(
-                        f"🔄 Updated **\"{matched_el['name']}\"** "
-                        f"(matched at {sim_pct} similarity).\n"
-                        f"New fields added: {key_list}"
+                        f"🔄 Updated **\"{matched_el['name']}\"** ({sim_pct} match).\n"
+                        f"Added fields: {key_list}"
                     )
                 else:
                     messages.append(
-                        f"🔄 **\"{matched_el['name']}\"** already has all the provided fields "
-                        f"(matched at {sim_pct}). No changes needed."
+                        f"🔄 **\"{matched_el['name']}\"** ({sim_pct} match) already has all "
+                        f"the provided fields. No changes needed."
                     )
-
             else:
-                # ── INSERT MODE ─────────────────────────────────────────────
                 result["mode"] = "create"
                 enriched_fields = enrich_fields(raw_fields, element_name, entity_type_name)
                 element = db.create_element(element_name, entity_type_id, enriched_fields)
@@ -405,11 +464,12 @@ def process_input(user_text: str) -> dict:
                 hint = ""
                 if check["match"]:
                     hint = (
-                        f"\n💡 Tip: **\"{check['match']['name']}\"** is somewhat similar "
-                        f"({check['similarity']:.0%}). Use SAME_AS to link them if related."
+                        f"\n💡 **\"{check['match']['name']}\"** is somewhat similar "
+                        f"({check['similarity']:.0%}). Say **'merge {element_name}'** "
+                        f"or **'link as SAME_AS'** if they are the same entity."
                     )
                 messages.append(
-                    f"✅ Created element **\"{element_name}\"** (type: {entity_type_name}).\n"
+                    f"✅ Created **\"{element_name}\"** (type: {entity_type_name}).\n"
                     + (f"Fields:\n{field_list}" if field_list else "")
                     + hint
                 )
@@ -425,8 +485,8 @@ def process_input(user_text: str) -> dict:
 
             if from_id is None or to_id is None or rel_id is None:
                 messages.append(
-                    "❌ Could not resolve all elements or the relationship type. "
-                    "Ensure they exist first."
+                    "❌ Could not resolve elements or relationship type. "
+                    "Ensure they all exist first."
                 )
             else:
                 rel = db.create_element_relationship(

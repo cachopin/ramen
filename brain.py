@@ -299,22 +299,109 @@ def _sort_actions(actions: list[dict]) -> list[dict]:
 # ── Context builder ────────────────────────────────────────────────────────────
 
 def _build_light_context() -> dict:
+    """Static fallback: most-recently-created elements."""
     entities = db.list_entity_types()
     rel_types = db.list_relationship_types()
     elements = db.list_elements()
     return {
         "entity_type_names": [e["name"] for e in entities],
         "relationship_type_names": [r["name"] for r in rel_types],
-        # Pass ALL element names so planner knows what already exists
         "all_element_names": [el["name"] for el in elements[:60]],
+        "context_mode": "recent",
     }
 
 
+def _build_relevant_context(user_text: str) -> dict:
+    """
+    Semantic pre-search context builder.
+
+    1. Embed the raw user query.
+    2. Find the top 1-3 most relevant entity types (wide threshold ~0.25).
+    3. For each, pull the top 7 most relevant elements within that type.
+    4. Merge: semantically relevant elements first, then fill remaining
+       slots (up to 60 total) with recently-created elements as a safety net.
+    Falls back to the static recency-based context on any error.
+    """
+    entities = db.list_entity_types()
+    rel_types = db.list_relationship_types()
+    entity_type_names = [e["name"] for e in entities]
+    rel_type_names = [r["name"] for r in rel_types]
+
+    # Build an id → name map for logging
+    et_id_to_name = {e["id"]: e["name"] for e in entities}
+
+    try:
+        query_embedding = db.embed(user_text[:500])
+
+        # Step 1: find most relevant entity types (permissive threshold)
+        top_entity_types = db.semantic_search_entity_types(
+            query_embedding, threshold=0.25, count=3
+        )
+
+        relevant_names: list[str] = []
+        seen: set[str] = set()
+
+        # Step 2: for each relevant type, pull its most relevant elements
+        for et in top_entity_types:
+            et_id = et.get("id")
+            if not et_id:
+                continue
+            matches = db.semantic_search_elements_in_entity(
+                query_embedding, et_id, threshold=0.20, count=7
+            )
+            for m in matches:
+                name = m.get("name", "")
+                if name and name not in seen:
+                    relevant_names.append(name)
+                    seen.add(name)
+
+        if relevant_names:
+            type_labels = [et_id_to_name.get(et.get("id"), "?") for et in top_entity_types]
+            print(
+                f"[PRE-SEARCH] {len(relevant_names)} relevant element(s) "
+                f"across type(s): {type_labels}",
+                flush=True,
+            )
+
+        # Step 3: fill remaining slots with recently-created elements
+        all_elements = db.list_elements()
+        for el in all_elements:
+            if len(relevant_names) >= 60:
+                break
+            name = el.get("name", "")
+            if name and name not in seen:
+                relevant_names.append(name)
+                seen.add(name)
+
+        return {
+            "entity_type_names": entity_type_names,
+            "relationship_type_names": rel_type_names,
+            "all_element_names": relevant_names,
+            "context_mode": "relevant" if relevant_names else "recent",
+        }
+
+    except Exception as e:
+        print(f"[PRE-SEARCH] error: {e} — falling back to static context", flush=True)
+        elements = db.list_elements()
+        return {
+            "entity_type_names": entity_type_names,
+            "relationship_type_names": rel_type_names,
+            "all_element_names": [el["name"] for el in elements[:60]],
+            "context_mode": "recent (fallback)",
+        }
+
+
 def parse_intent(user_text: str, light_context: dict, history: list[dict]) -> dict:
+    ctx_mode = light_context.get("context_mode", "recent")
+    elements_label = (
+        "Known elements (semantically relevant to this query)"
+        if ctx_mode == "relevant"
+        else "Known elements"
+    )
     context = (
         f"Known entity types: {light_context.get('entity_type_names', [])}\n"
         f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
-        f"Known elements: {light_context.get('all_element_names', [])}"
+        f"{elements_label}: {light_context.get('all_element_names', [])}"
     )
     user_msg = (
         f"{context}\n\n"
@@ -924,7 +1011,7 @@ def process_input(
     if confirmed and pending_actions:
         actions = list(pending_actions)
     else:
-        light_ctx = _build_light_context()
+        light_ctx = _build_relevant_context(user_text)
         try:
             plan = parse_intent(user_text, light_ctx, history)
         except Exception as e:

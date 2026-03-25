@@ -22,8 +22,35 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "last_result" not in st.session_state:
     st.session_state.last_result = None
-if "pending_confirmation" not in st.session_state:
-    st.session_state.pending_confirmation = False
+if "pending_request" not in st.session_state:
+    # Original user text that is awaiting confirmation
+    st.session_state.pending_request = None
+if "pending_actions" not in st.session_state:
+    # Serialized action list planned for the pending request
+    st.session_state.pending_actions = None
+
+
+# ── Confirmation helpers ───────────────────────────────────────────────────────
+
+_AFFIRMATIVE = {
+    "yes", "si", "sí", "ok", "sure", "go", "proceed", "confirm", "create it",
+    "create them", "do it", "yep", "yeah", "adelante", "go ahead", "correct",
+    "absolutely", "affirmative", "y", "sounds good", "perfect", "great",
+}
+_NEGATIVE = {
+    "no", "nope", "cancel", "stop", "don't", "skip", "nevermind",
+    "never mind", "abort", "reject", "nah",
+}
+
+
+def _is_confirmation(text: str) -> bool:
+    t = text.strip().lower().rstrip("!.")
+    return t in _AFFIRMATIVE or any(w in t for w in _AFFIRMATIVE)
+
+
+def _is_rejection(text: str) -> bool:
+    t = text.strip().lower()
+    return t in _NEGATIVE or any(w in t for w in _NEGATIVE)
 
 
 # ── Layout ─────────────────────────────────────────────────────────────────────
@@ -103,8 +130,9 @@ def render_elements(graph: dict):
                     rows = [
                         {
                             "Field": k,
+                            "Type": (v.get("type", "text") if isinstance(v, dict) else "text"),
                             "Value": str(v.get("value", "") if isinstance(v, dict) else v),
-                            "Business Description": (
+                            "Description": (
                                 v.get("description", "") if isinstance(v, dict) else ""
                             ),
                         }
@@ -145,7 +173,8 @@ def render_graph_visual(graph: dict):
     st.subheader("🕸 Element Relationship Map")
     try:
         from pyvis.network import Network
-        import tempfile, os as _os
+        import tempfile
+        import os as _os
 
         net = Network(
             height="440px",
@@ -215,14 +244,18 @@ def _mode_badge(mode: str) -> str:
 with chat_col:
     st.header("💬 Chat")
 
-    # Status indicator for last operation
     if st.session_state.last_result:
         mode = st.session_state.last_result.get("mode", "")
         badge = _mode_badge(mode)
         if badge:
             st.caption(f"Last operation: {badge}")
-        if st.session_state.last_result.get("pending_confirmation"):
-            st.warning("Awaiting your confirmation — reply in the chat below.")
+
+    # Show confirmation banner when awaiting a reply
+    if st.session_state.pending_request:
+        st.warning(
+            "⏳ **Awaiting your confirmation** — reply **yes** to proceed or **no** to cancel.",
+            icon="🤔",
+        )
 
     chat_container = st.container(height=480)
     with chat_container:
@@ -239,26 +272,62 @@ with chat_col:
 
         with st.spinner("Ramen is thinking…"):
             try:
-                # Pass all messages except the one just appended (that's the current input)
                 history = st.session_state.messages[:-1]
-                result = brain.process_input(user_input, chat_history=history)
+
+                # ── Confirmation / rejection of pending request ────────────────
+                if st.session_state.pending_request and st.session_state.pending_actions:
+                    if _is_confirmation(user_input):
+                        # Execute the stored pending plan
+                        result = brain.process_input(
+                            st.session_state.pending_request,
+                            chat_history=history,
+                            confirmed=True,
+                            pending_actions=st.session_state.pending_actions,
+                        )
+                        st.session_state.pending_request = None
+                        st.session_state.pending_actions = None
+
+                    elif _is_rejection(user_input):
+                        result = {
+                            "mode": "create",
+                            "message": "✅ Cancelled — nothing was created.",
+                            "pending_confirmation": False,
+                            "planned_actions": None,
+                        }
+                        st.session_state.pending_request = None
+                        st.session_state.pending_actions = None
+
+                    else:
+                        # User sent a completely new message — clear pending and process fresh
+                        st.session_state.pending_request = None
+                        st.session_state.pending_actions = None
+                        result = brain.process_input(user_input, chat_history=history)
+
+                else:
+                    # Normal path
+                    result = brain.process_input(user_input, chat_history=history)
+
+                # ── Store pending state if confirmation needed ──────────────────
+                if result.get("pending_confirmation"):
+                    st.session_state.pending_request = user_input
+                    st.session_state.pending_actions = result.get("planned_actions")
+
                 st.session_state.last_result = result
-                st.session_state.pending_confirmation = result.get(
-                    "pending_confirmation", False
-                )
                 reply = result.get("message", "Done.")
+
             except Exception as e:
                 reply = f"❌ Error: {e}"
                 st.session_state.last_result = None
 
         st.session_state.messages.append({"role": "assistant", "content": reply})
-        # Invalidate graph cache after write operations
         load_graph.clear()
         st.rerun()
 
     if st.button("🗑 Clear chat", use_container_width=True):
         st.session_state.messages = []
         st.session_state.last_result = None
+        st.session_state.pending_request = None
+        st.session_state.pending_actions = None
         st.rerun()
 
 
@@ -267,7 +336,6 @@ with chat_col:
 with graph_col:
     graph = load_graph()
 
-    # Summary metrics
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Entity Types", len(graph.get("ontology_entities", [])))
     m2.metric("Rel Types", len(graph.get("ontology_relationships", [])))

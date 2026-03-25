@@ -37,19 +37,66 @@ def _llm() -> OpenAI:
 # ── Safe JSON helpers ──────────────────────────────────────────────────────────
 
 def _safe_parse_json(raw: str) -> Any:
+    """
+    Parse LLM output to a Python dict.
+    Strategy:
+      1. Strip markdown fences.
+      2. Try to parse directly.
+      3. If that fails, extract the first JSON object or array from the text.
+      4. Normalise arrays → {"actions": [...]}.
+      5. Return {"actions": []} as last resort — never raises.
+    """
     text = raw.strip()
+
+    # Strip markdown fences
     for fence in ("```json", "```"):
         if text.startswith(fence):
             text = text[len(fence):]
     text = text.rstrip("`").strip()
+
+    # Direct parse
     try:
         parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return {"actions": parsed}
+        if isinstance(parsed, dict):
+            return parsed
     except json.JSONDecodeError:
-        return {"actions": []}
-    if isinstance(parsed, list):
-        return {"actions": parsed}
-    if isinstance(parsed, dict):
-        return parsed
+        pass
+
+    # Extract first JSON object or array from anywhere in the text
+    for start_char, end_char in [('{', '}'), ('[', ']')]:
+        idx = text.find(start_char)
+        if idx == -1:
+            continue
+        depth = 0
+        in_str = False
+        escape = False
+        for i, ch in enumerate(text[idx:], start=idx):
+            if escape:
+                escape = False
+                continue
+            if ch == '\\' and in_str:
+                escape = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+            if not in_str:
+                if ch == start_char:
+                    depth += 1
+                elif ch == end_char:
+                    depth -= 1
+                    if depth == 0:
+                        candidate = text[idx:i + 1]
+                        try:
+                            parsed = json.loads(candidate)
+                            if isinstance(parsed, list):
+                                return {"actions": parsed}
+                            if isinstance(parsed, dict):
+                                return parsed
+                        except json.JSONDecodeError:
+                            break
+
     return {"actions": []}
 
 
@@ -267,15 +314,46 @@ def parse_intent(user_text: str, light_context: dict, history: list[dict]) -> di
     context = (
         f"Known entity types: {light_context.get('entity_type_names', [])}\n"
         f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
-        f"Known elements (all): {light_context.get('all_element_names', [])}"
+        f"Known elements: {light_context.get('all_element_names', [])}"
     )
-    user_msg = f"{context}\n\nUser input:\n{user_text}"
-    result = _json_chat_with_history(PLANNER_SYSTEM, history, user_msg)
-    if not isinstance(result, dict):
-        return {"actions": []}
-    if "actions" not in result:
-        return {"actions": []}
-    return result
+    user_msg = (
+        f"{context}\n\n"
+        f"IMPORTANT: Respond ONLY with a JSON object in the format "
+        f'{{ "actions": [ ... ] }}. No markdown, no explanation, just JSON.\n\n'
+        f"User input: {user_text}"
+    )
+
+    raw = _chat_with_history(PLANNER_SYSTEM, history, user_msg)
+    print(f"[PLANNER] raw[:400] = {raw[:400]!r}", flush=True)
+
+    result = _safe_parse_json(raw)
+
+    # LLM sometimes returns a single action dict instead of {"actions": [...]}
+    if isinstance(result, dict) and "type" in result and "actions" not in result:
+        print("[PLANNER] single-action dict — wrapping", flush=True)
+        result = {"actions": [result]}
+
+    actions = result.get("actions") if isinstance(result, dict) else []
+    print(f"[PLANNER] parsed {len(actions or [])} action(s)", flush=True)
+
+    # Retry once with a stripped-down prompt when the first pass returns nothing
+    if not actions:
+        print("[PLANNER] empty — retrying with simpler prompt", flush=True)
+        simple_msg = (
+            f"Entity types in graph: {light_context.get('entity_type_names', [])}\n"
+            f"Elements in graph: {light_context.get('all_element_names', [])}\n\n"
+            f"Request: {user_text}\n\n"
+            f'Return ONLY: {{ "actions": [ ... ] }}'
+        )
+        raw2 = _chat(PLANNER_SYSTEM, simple_msg)
+        print(f"[PLANNER] retry raw[:400] = {raw2[:400]!r}", flush=True)
+        result2 = _safe_parse_json(raw2)
+        if isinstance(result2, dict) and "type" in result2 and "actions" not in result2:
+            result2 = {"actions": [result2]}
+        if result2.get("actions"):
+            return result2
+
+    return result if isinstance(result, dict) else {"actions": []}
 
 
 # ── New-entity-type detection (for confirmation flow) ─────────────────────────

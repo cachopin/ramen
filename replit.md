@@ -30,8 +30,9 @@ Ramen is a Python-based Agentic Knowledge Graph built with Streamlit, LlamaIndex
 
 ### Element Level
 - **Elements** — specific records (e.g. "Paco's Power of Attorney") belonging to an entity type
-- **Element fields** — each field has a `value` AND a `description` (mandatory)
+- **Element fields** — typed: each field has `value`, `type` (text/number/date/boolean), and `description`
 - **Element Relationships** — link two specific elements via a relationship type, with a description
+- **Entity Schema** — `_ENTITY_FIELD_SCHEMA` in-memory dict tracks field types per entity type for query-time use
 
 ## Database Schema (4 tables)
 

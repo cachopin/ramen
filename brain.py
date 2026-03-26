@@ -205,17 +205,59 @@ Emergent Schema and Inference-First principles.
    to register the field types on the parent entity type. This enables query-time filtering.
 
 6. QUERY MODE — STRUCTURED EXECUTION PLAN
-   For questions ("what is the total…", "show me all…", "how many…"):
-   Emit a query action with a structured plan:
-     step 1: FILTER_ELEMENTS (entity_type, conditions)
-     step 2: CALCULATE (aggregation: SUM/AVERAGE/COUNT/MAX/MIN, field)
-     step 3: ANSWER (format description)
+   For questions ("what is the total…", "show me all…", "how many…", "who has…",
+   "which … holds…", "list all…"):
+   Emit a query action with a structured plan using these operations:
 
-7. CONVERSATIONAL MEMORY
+   • FILTER_ELEMENTS (entity_type, conditions)
+     Filter by entity type AND/OR field values.
+     Use field "name" with operator "contains" to search by the element's name.
+     Leave conditions=[] to get all elements of that type.
+
+   • TRAVERSE_RELATIONSHIPS
+     Walk graph edges from the current result set.
+     direction "incoming" → return elements that POINT TO the result set (A → result_set)
+     direction "outgoing" → return elements POINTED TO by the result set (result_set → B)
+     direction "any"      → both directions
+     Optional "relationship_type": restrict to a specific type (e.g. "HAS_CERTIFICATE")
+     Optional "return_entity_type": filter traversed nodes to a given entity type
+
+   • CALCULATE (aggregation: SUM/AVERAGE/COUNT/MAX/MIN, field)
+
+   • ANSWER (format description)
+
+   ══ EXAMPLE: "Who has EFQM certifications?" ══
+   step 1: FILTER_ELEMENTS  entity_type="Certificate"
+           conditions=[{"field": "name", "operator": "contains", "value": "EFQM"}]
+   step 2: TRAVERSE_RELATIONSHIPS  direction="incoming"
+           (find elements that point TO the EFQM certificates — i.e. the holders)
+   step 3: ANSWER  format="List of entities that hold EFQM certifications"
+
+   ══ EXAMPLE: "Show all Certificate elements with type EFQM" ══
+   step 1: FILTER_ELEMENTS  entity_type="Certificate"
+           conditions=[{"field": "type", "operator": "eq", "value": "EFQM"}]
+   step 2: ANSWER
+
+   ══ EXAMPLE: "What is the average score of all certificates?" ══
+   step 1: FILTER_ELEMENTS  entity_type="Certificate"  conditions=[]
+   step 2: CALCULATE  aggregation="AVERAGE"  field="points"
+   step 3: ANSWER
+
+7. RELATIONSHIP TYPE CHANGES
+   When the user says "change", "replace", or "update" a relationship between two elements:
+   → FIRST emit delete_relationship (priority 0 — executes before all creates).
+   → THEN emit create_element_relationship with the new type.
+   ══ EXAMPLE: "Change the link between Vida Senior and Cristobal from EMPLOYS to MANAGES" ══
+   1. { "type": "delete_relationship", "from_element": "Vida Senior",
+        "to_element": "Cristobal", "relationship_type": "EMPLOYS" }
+   2. { "type": "create_element_relationship", "from_element": "Vida Senior",
+        "to_element": "Cristobal", "relationship_type": "MANAGES", "description": "..." }
+
+8. CONVERSATIONAL MEMORY
    Use conversation history to resolve pronouns ("them", "it", "that company").
    "actually…" or "no, I meant…" → correct the most recent action.
 
-8. BATCH MODE
+9. BATCH MODE
    Multiple entities in one message (AND / & / commas) → one action set per entity.
 
 ━━━ MANDATORY ACTION ORDER ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -254,8 +296,12 @@ Within a single response, ALWAYS emit actions in this order:
   "plan": [
     { "step": 1, "operation": "FILTER_ELEMENTS", "entity_type": str,
       "conditions": [{ "field": str, "operator": "gt"|"lt"|"eq"|"gte"|"lte"|"contains", "value": any }] },
-    { "step": 2, "operation": "CALCULATE", "aggregation": "SUM"|"AVERAGE"|"COUNT"|"MAX"|"MIN", "field": str },
-    { "step": 3, "operation": "ANSWER", "format": str }
+    { "step": 2, "operation": "TRAVERSE_RELATIONSHIPS",
+      "direction": "incoming"|"outgoing"|"any",
+      "relationship_type": str,
+      "return_entity_type": str },
+    { "step": 3, "operation": "CALCULATE", "aggregation": "SUM"|"AVERAGE"|"COUNT"|"MAX"|"MIN", "field": str },
+    { "step": 4, "operation": "ANSWER", "format": str }
   ] }
 
 { "type": "invert_relationship", "from_element": str, "to_element": str, "relationship_type": str }
@@ -827,6 +873,9 @@ def compute_update_delta(
 def execute_query_plan(plan: list[dict], question: str) -> str:
     all_elements = db.list_elements()
     all_entity_types = {e["id"]: e["name"] for e in db.list_entity_types()}
+    # Pre-load relationships once (needed for TRAVERSE_RELATIONSHIPS)
+    all_rels = db.list_element_relationships()
+    el_id_map = {e["id"]: e for e in all_elements}
     result_set: list[dict] = list(all_elements)
     calc_result: Any = None
     calc_field: str = ""
@@ -854,6 +903,20 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
                 cond_val = cond.get("value")
                 filtered = []
                 for el in result_set:
+                    # Special case: search on the element's own name
+                    if field.lower() in ("name", "element_name"):
+                        el_val = el.get("name", "")
+                        try:
+                            if operator == "contains":
+                                if str(cond_val).lower() in str(el_val).lower():
+                                    filtered.append(el)
+                            elif operator == "eq":
+                                if str(el_val).lower() == str(cond_val).lower():
+                                    filtered.append(el)
+                        except (ValueError, TypeError):
+                            pass
+                        continue
+                    # Standard field lookup
                     fields = el.get("fields") or {}
                     fd = fields.get(field)
                     if fd is None:
@@ -881,6 +944,45 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
                         pass
                 if step.get("conditions"):
                     result_set = filtered
+
+        elif op == "TRAVERSE_RELATIONSHIPS":
+            direction = step.get("direction", "any")
+            rel_type_filter = (step.get("relationship_type") or "").lower()
+            return_entity_type = (step.get("return_entity_type") or "").lower()
+
+            # Resolve optional relationship type filter to an ID
+            rel_type_id_filter: Optional[int] = None
+            if rel_type_filter:
+                for rt in db.list_relationship_types():
+                    if rt["name"].lower() == rel_type_filter:
+                        rel_type_id_filter = rt["id"]
+                        break
+
+            result_ids = {e["id"] for e in result_set}
+            traversed_ids: set[int] = set()
+
+            for rel in all_rels:
+                if rel_type_id_filter and rel.get("relationship_type_id") != rel_type_id_filter:
+                    continue
+                from_id = rel.get("from_element_id")
+                to_id = rel.get("to_element_id")
+                # incoming: result_set nodes are TO end → return FROM nodes (who points TO them)
+                if direction in ("incoming", "any") and to_id in result_ids and from_id:
+                    traversed_ids.add(from_id)
+                # outgoing: result_set nodes are FROM end → return TO nodes
+                if direction in ("outgoing", "any") and from_id in result_ids and to_id:
+                    traversed_ids.add(to_id)
+
+            result_set = [el_id_map[eid] for eid in traversed_ids if eid in el_id_map]
+
+            # Optional: filter traversed nodes to a specific entity type
+            if return_entity_type:
+                type_id_map_lower = {v.lower(): k for k, v in all_entity_types.items()}
+                target_type_id = type_id_map_lower.get(return_entity_type)
+                if target_type_id:
+                    result_set = [e for e in result_set if e.get("entity_type_id") == target_type_id]
+
+            print(f"[TRAVERSE] direction={direction} → {len(result_set)} element(s)", flush=True)
 
         elif op == "CALCULATE":
             calc_agg = step.get("aggregation", "COUNT")
@@ -1105,15 +1207,38 @@ def process_input(
         elif atype == "query":
             result["mode"] = "query"
             plan_steps = action.get("plan", [])
-            if plan_steps:
-                answer = execute_query_plan(plan_steps, action.get("question", user_text))
-            else:
-                slice_data = {
+            question = action.get("question", user_text)
+
+            def _full_slice() -> dict:
+                """Build a complete, relationship-aware data slice for the LLM."""
+                all_els = db.list_elements()
+                all_rts = db.list_relationship_types()
+                all_raw_rels = db.list_element_relationships()
+                el_name_map = {e["id"]: e["name"] for e in all_els}
+                rt_name_map = {r["id"]: r["name"] for r in all_rts}
+                return {
                     "entity_types": db.list_entity_types(),
-                    "relationship_types": db.list_relationship_types(),
-                    "elements": db.list_elements()[:40],
+                    "relationship_types": all_rts,
+                    "elements": all_els,
+                    "relationships": [
+                        {
+                            "from": el_name_map.get(r["from_element_id"], f"id:{r['from_element_id']}"),
+                            "type": rt_name_map.get(r["relationship_type_id"], "UNKNOWN"),
+                            "to": el_name_map.get(r["to_element_id"], f"id:{r['to_element_id']}"),
+                        }
+                        for r in all_raw_rels
+                    ],
                 }
-                answer = answer_query(action.get("question", user_text), slice_data)
+
+            if plan_steps:
+                answer = execute_query_plan(plan_steps, question)
+                # If the structured plan found nothing, fall through to LLM
+                if "No matching elements" in answer:
+                    print("[QUERY] plan returned empty — falling back to LLM", flush=True)
+                    answer = answer_query(question, _full_slice())
+            else:
+                answer = answer_query(question, _full_slice())
+
             result["query_answer"] = answer
             messages.append(f"**Answer:** {answer}")
 

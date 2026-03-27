@@ -184,6 +184,29 @@ def create_element(name: str, entity_type_id: int, fields: dict) -> dict:
     return res.data[0] if res.data else {}
 
 
+def force_set_element_fields(element_id: int, fields_override: dict) -> dict:
+    """
+    Force-overwrite specific fields on an element (used by bulk update_set).
+    fields_override: dict of { field_name: { value, type, description? } }
+    Existing fields NOT in fields_override are preserved unchanged.
+    """
+    existing = get_element(element_id)
+    if not existing:
+        return {}
+    current_fields: dict = dict(existing.get("fields") or {})
+    for key, new_val in fields_override.items():
+        current_fields[key] = new_val  # hard overwrite for set operations
+    embedding = embed(_element_embed_text(existing["name"], current_fields))
+    client = get_client()
+    res = (
+        client.table("elements")
+        .update({"fields": current_fields, "embedding": embedding})
+        .eq("id", element_id)
+        .execute()
+    )
+    return res.data[0] if res.data else {}
+
+
 def update_element_fields(element_id: int, new_metadata: dict) -> dict:
     """Deep-merge: new keys added, existing keys never overwritten."""
     existing = get_element(element_id)

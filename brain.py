@@ -312,6 +312,17 @@ Within a single response, ALWAYS emit actions in this order:
 { "type": "find_duplicates", "entity_type": str }
 { "type": "link_same_as", "element_a": str, "element_b": str }
 
+{ "type": "update_set",
+  "entity_type": str,
+  "filters": { "<field_name>": "<value>", ... },
+  "update_fields": { "<field>": { "value": any, "type": "text"|"number"|"date"|"boolean", "description": str } } }
+
+{ "type": "create_element_relationship_set",
+  "source_filter": { "entity_type": str, "<field_name>": "<value>", ... },
+  "target_element": str,
+  "relationship_type": str,
+  "description": str }
+
 ━━━ DIRECTIVE 10 — DUPLICATE DETECTION & TARGETED MERGES ━━━━━━━━━━━━━━━━━━━━━━
 
 • When the user asks to "find duplicates", "check for repeated items", "which ones are duplicated", "are there any duplicates", or "show me duplicates":
@@ -368,6 +379,38 @@ step 1: FILTER_ELEMENTS  entity_type="Division"  conditions=[]
 step 2: FILTER_UNCONNECTED  anchor_element="<any Person>"  direction="from"
 step 3: ANSWER
 
+━━━ DIRECTIVE 12 — SET MODE: BULK MUTATIONS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Use `update_set` when the user wants to update MULTIPLE elements that share a common trait.
+Use `create_element_relationship_set` when the user wants to LINK a filtered set of elements to a single anchor.
+
+TRIGGER PHRASES: "all hotels in …", "every person with …", "set … for all …",
+"connect all … to …", "link all … in … to …", "mark all …", "flag all …".
+
+Rules:
+• `filters` must always include at least one key. Never pass an empty filters dict.
+• `source_filter` must always include "entity_type" plus at least one additional field filter.
+  If no field filter exists but entity_type is clearly a group, pass {"entity_type": str} only.
+• The executor will prevent duplicate relationship creation — safe to emit even if some are already linked.
+• For `update_fields`, every field MUST have "value", "type", and optionally "description".
+
+══ EXAMPLE: "Find all people in Marketing and set their status to 'Reviewed'." ══
+→ { "type": "update_set", "entity_type": "Person",
+    "filters": {"division": "Marketing"},
+    "update_fields": {"status": {"value": "Reviewed", "type": "text", "description": "Review status of the person."}} }
+
+══ EXAMPLE: "Connect all hotels in Barcelona to Mediterranean Region." ══
+→ { "type": "create_element_relationship_set",
+    "source_filter": {"entity_type": "Hotel", "city": "Barcelona"},
+    "target_element": "Mediterranean Region",
+    "relationship_type": "PART_OF",
+    "description": "Hotel belongs to the Mediterranean Region." }
+
+══ EXAMPLE: "Set 'certified' to true for all hotels." ══
+→ { "type": "update_set", "entity_type": "Hotel",
+    "filters": {},
+    "update_fields": {"certified": {"value": true, "type": "boolean", "description": "Whether the hotel is certified."}} }
+
 ━━━ STRICT RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 - Every field MUST include "value", "type", AND "description". No exceptions.
@@ -391,8 +434,10 @@ _ACTION_PRIORITY = {
     "create_relationship_type": 2,
     "create_element": 3,
     "update_element": 3,
+    "update_set": 3,
     "update_entity_schema": 4,
     "create_element_relationship": 5,
+    "create_element_relationship_set": 5,
     "query": 6,
 }
 
@@ -1560,6 +1605,83 @@ def process_input(
                     + hint
                 )
 
+        # ── Bulk Update (update_set) ───────────────────────────────────────────
+        elif atype == "update_set":
+            entity_type_name = action.get("entity_type", "")
+            filters = action.get("filters", {})
+            update_fields_raw = action.get("update_fields", {})
+
+            entity_type_id, _, resolved_type = _auto_ensure_entity_type(
+                entity_type_name, entity_type_cache
+            )
+            all_els = db.list_elements(entity_type_id)
+
+            def _matches_set_filters(el: dict, filt: dict) -> bool:
+                if not filt:
+                    return True
+                el_fields = el.get("fields") or {}
+                for key, expected in filt.items():
+                    if key == "entity_type":
+                        continue
+                    if key == "name":
+                        if str(expected).lower() not in el.get("name", "").lower():
+                            return False
+                    else:
+                        field_data = el_fields.get(key, {})
+                        field_val = (
+                            field_data.get("value", field_data)
+                            if isinstance(field_data, dict) else field_data
+                        )
+                        if str(field_val).lower() != str(expected).lower():
+                            return False
+                return True
+
+            matched_els = [el for el in all_els if _matches_set_filters(el, filters)]
+
+            if not matched_els:
+                filter_desc = ", ".join(f"{k}={v}" for k, v in filters.items()) or "all"
+                messages.append(
+                    f"⚠️ No **{resolved_type}** elements matched filters [{filter_desc}]."
+                )
+            else:
+                # Normalize update_fields: scalar values → typed dict format
+                normalized_fields: dict = {}
+                for fname, fval in update_fields_raw.items():
+                    if isinstance(fval, dict) and "value" in fval:
+                        normalized_fields[fname] = fval
+                    else:
+                        # infer type from value
+                        if isinstance(fval, bool):
+                            ftype = "boolean"
+                        elif isinstance(fval, (int, float)):
+                            ftype = "number"
+                        else:
+                            ftype = "text"
+                        normalized_fields[fname] = {
+                            "value": fval,
+                            "type": ftype,
+                            "description": f"{fname} of {resolved_type}.",
+                        }
+
+                updated_count = 0
+                for el in matched_els:
+                    db.force_set_element_fields(el["id"], normalized_fields)
+                    updated_count += 1
+
+                field_summary = ", ".join(
+                    f"**{k}** = `{v['value'] if isinstance(v, dict) else v}`"
+                    for k, v in normalized_fields.items()
+                )
+                filter_desc = (
+                    ", ".join(f"{k}={v}" for k, v in filters.items() if k != "entity_type")
+                    or "all"
+                )
+                messages.append(
+                    f"✅ Updated **{updated_count} {resolved_type}** element(s) "
+                    f"[filter: {filter_desc}] → set {field_summary}"
+                )
+            result["mode"] = "update"
+
         # ── Create Element Relationship ────────────────────────────────────────
         elif atype == "create_element_relationship":
             from_name = action.get("from_element", "")
@@ -1662,6 +1784,110 @@ def process_input(
                 rel_note + link_line
                 + ("\n" + "\n".join(sub_display) if sub_display else "")
             )
+
+        # ── Bulk Link (create_element_relationship_set) ────────────────────────
+        elif atype == "create_element_relationship_set":
+            source_filter = action.get("source_filter", {})
+            target_name = action.get("target_element", "")
+            rel_type_name = action.get("relationship_type", "RELATED_TO")
+            description = action.get("description", "")
+
+            # Extract entity_type from source_filter
+            src_entity_type = source_filter.get("entity_type", "")
+            field_filters = {k: v for k, v in source_filter.items() if k != "entity_type"}
+
+            if not src_entity_type:
+                messages.append(
+                    f"⚠️ `create_element_relationship_set` requires `entity_type` in `source_filter`."
+                )
+                continue
+
+            src_type_id, _, resolved_src_type = _auto_ensure_entity_type(
+                src_entity_type, entity_type_cache
+            )
+            all_src_els = db.list_elements(src_type_id)
+
+            # Filter by field values (reuse helper defined in update_set block)
+            def _matches_rel_filters(el: dict, filt: dict) -> bool:
+                if not filt:
+                    return True
+                el_fields = el.get("fields") or {}
+                for key, expected in filt.items():
+                    if key == "name":
+                        if str(expected).lower() not in el.get("name", "").lower():
+                            return False
+                    else:
+                        field_data = el_fields.get(key, {})
+                        field_val = (
+                            field_data.get("value", field_data)
+                            if isinstance(field_data, dict) else field_data
+                        )
+                        if str(field_val).lower() != str(expected).lower():
+                            return False
+                return True
+
+            matched_srcs = [el for el in all_src_els if _matches_rel_filters(el, field_filters)]
+
+            if not matched_srcs:
+                filter_desc = ", ".join(f"{k}={v}" for k, v in field_filters.items()) or "all"
+                messages.append(
+                    f"⚠️ No **{resolved_src_type}** elements matched filters [{filter_desc}]."
+                )
+                continue
+
+            # Resolve target element
+            target_candidates = _resolve_elements(target_name)
+            if not target_candidates:
+                target_el = _auto_create_element_for_rel(target_name, entity_type_cache)
+                if not target_el:
+                    messages.append(
+                        f"⚠️ Target element **\"{target_name}\"** not found and could not be auto-created."
+                    )
+                    continue
+            else:
+                target_el = target_candidates[0]
+
+            # Ensure relationship type
+            _temp_src = matched_srcs[0]
+            rel_id, rel_was_created = _auto_ensure_rel_type(
+                rel_type_name,
+                _temp_src.get("entity_type_id", 1),
+                target_el.get("entity_type_id", 1),
+            )
+            if rel_was_created:
+                messages.append(
+                    f"📋 Registered new relationship type **\"{rel_type_name.upper()}\"**."
+                )
+
+            # Load all existing rels once for deduplication
+            _all_rels_set = db.list_element_relationships()
+            _target_id = target_el["id"]
+            _already_linked_ids = {
+                r["from_element_id"]
+                for r in _all_rels_set
+                if r["to_element_id"] == _target_id
+            }
+
+            linked_count = 0
+            skipped_count = 0
+            for src_el in matched_srcs:
+                if src_el["id"] in _already_linked_ids:
+                    skipped_count += 1
+                    continue
+                desc = description or f"{src_el['name']} {rel_type_name} {target_el['name']}."
+                _smart_create_relationship(src_el["id"], _target_id, rel_id, rel_type_name, desc)
+                linked_count += 1
+
+            filter_desc = (
+                ", ".join(f"{k}={v}" for k, v in field_filters.items()) or "all"
+            )
+            skip_note = f" ({skipped_count} already linked — skipped)" if skipped_count else ""
+            messages.append(
+                f"✅ Linked **{linked_count} {resolved_src_type}** element(s) "
+                f"[filter: {filter_desc}] → **\"{target_el['name']}\"** "
+                f"via **{rel_type_name.upper()}**{skip_note}"
+            )
+            result["mode"] = "create"
 
         # ── Unknown ────────────────────────────────────────────────────────────
         elif atype == "unknown":

@@ -55,7 +55,11 @@ def _is_rejection(text: str) -> bool:
 # ── Layout ─────────────────────────────────────────────────────────────────────
 logo_col, title_col = st.columns([0.2, 1], vertical_alignment="center")
 with logo_col:
-    st.image("artifacts/ramen-app/public/ramen_logo.png", width=100)
+    try:
+        with open("artifacts/ramen-app/public/ramen_logo.png", "rb") as f:
+            st.image(f, width=100)
+    except FileNotFoundError:
+        st.markdown("🍜")
 with title_col:
     st.title("Ramen — Knowledge State Machine")
     st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")

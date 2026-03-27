@@ -855,23 +855,19 @@ def render_health_dashboard(graph: dict):
     # ── Entity type filter ─────────────────────────────────────────────────────
     all_et_names = [e["name"] for e in entities]
     _ont_prior = [t for t in st.session_state.get("ont_type_ms", all_et_names) if t in all_et_names]
-    oc1, oc2, oc3 = st.columns([5, 1, 1])
+    oc1, oc2 = st.columns([5, 1])
     with oc1:
         ont_selected = st.multiselect(
             "ont_filter",
             options=all_et_names,
             default=_ont_prior,
-            placeholder="Filter entity types…",
+            placeholder="Filter entity types… (use X to clear)",
             label_visibility="collapsed",
             key="ont_type_ms",
         )
     with oc2:
         if st.button("All", key="ont_all", use_container_width=True):
             st.session_state["ont_type_ms"] = list(all_et_names)
-            st.rerun()
-    with oc3:
-        if st.button("Clear", key="ont_clear", use_container_width=True):
-            st.session_state["ont_type_ms"] = []
             st.rerun()
 
     ont_selected_set = set(ont_selected) if ont_selected else set(all_et_names)

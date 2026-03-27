@@ -422,9 +422,186 @@ def render_smart_registry(graph: dict):
             st.markdown("---")
             render_sidecar(sel_el, graph)
 
+    # ── Inline Graph (shares the same type filter as the registry above) ───────
+    st.markdown("---")
+    st.markdown("**🕸 Graph** — filtered by the types selected above")
+    render_inline_graph(graph, filtered, sidecar_id)
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 2. FOCUS MODE NAVIGATOR
+# 2a. INLINE GRAPH (embedded in Registry tab, shares the same type filter)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None):
+    """Compact graph rendered inside the Registry tab.
+    `pool` is already filtered by the registry's entity-type selection.
+    """
+    el_rels      = graph.get("element_relationships", [])
+    entity_map   = {e["id"]: e["name"] for e in graph.get("ontology_entities", [])}
+    rel_type_map = {r["id"]: r["name"] for r in graph.get("ontology_relationships", [])}
+
+    conn_counts: dict[int, int] = {}
+    for r in el_rels:
+        for eid in (r.get("from_element_id"), r.get("to_element_id")):
+            if eid:
+                conn_counts[eid] = conn_counts.get(eid, 0) + 1
+
+    pool_ids = {el["id"] for el in pool}
+
+    ig_c1, ig_c2 = st.columns([5, 1])
+    with ig_c1:
+        ig_search = st.text_input(
+            "ig_search",
+            placeholder="🔍 Search element in graph…",
+            key="inline_graph_search",
+            label_visibility="collapsed",
+        )
+    with ig_c2:
+        ig_show_all = st.checkbox("All", key="inline_graph_all", value=False)
+
+    # Determine focus node
+    focus_ids: set[int] = set()
+    focus_el_id: int | None = None
+
+    if ig_show_all:
+        focus_ids = set(pool_ids)
+    elif ig_search:
+        term = ig_search.lower()
+        matches = [el for el in pool if term in el["name"].lower()]
+        if not matches:
+            st.caption("No elements match that name in the current filter.")
+        elif len(matches) == 1:
+            focus_el_id = matches[0]["id"]
+            focus_ids.add(focus_el_id)
+            for r in el_rels:
+                fid, tid = r.get("from_element_id"), r.get("to_element_id")
+                if fid == focus_el_id and tid in pool_ids:
+                    focus_ids.add(tid)
+                elif tid == focus_el_id and fid in pool_ids:
+                    focus_ids.add(fid)
+        else:
+            opts = {
+                f"{el['name']} ({entity_map.get(el.get('entity_type_id'), '?')}) — id:{el['id']}": el["id"]
+                for el in matches
+            }
+            chosen = st.selectbox(
+                "Multiple matches — pick one:",
+                options=list(opts.keys()),
+                key="inline_graph_pick",
+            )
+            if chosen:
+                focus_el_id = opts[chosen]
+                focus_ids.add(focus_el_id)
+                for r in el_rels:
+                    fid, tid = r.get("from_element_id"), r.get("to_element_id")
+                    if fid == focus_el_id and tid in pool_ids:
+                        focus_ids.add(tid)
+                    elif tid == focus_el_id and fid in pool_ids:
+                        focus_ids.add(fid)
+    elif active_el_id and active_el_id in pool_ids:
+        focus_el_id = active_el_id
+        focus_ids.add(active_el_id)
+        for r in el_rels:
+            fid, tid = r.get("from_element_id"), r.get("to_element_id")
+            if fid == active_el_id and tid in pool_ids:
+                focus_ids.add(tid)
+            elif tid == active_el_id and fid in pool_ids:
+                focus_ids.add(fid)
+    else:
+        # Fallback: show all if pool is small enough, else prompt
+        if len(pool) <= 40:
+            focus_ids = set(pool_ids)
+        else:
+            st.markdown(
+                "<div style='text-align:center;padding:32px 20px;color:#666'>"
+                "<div style='font-size:2rem'>🕸</div>"
+                "<div style='margin-top:8px'>Select an element in the table above, or use the search to focus the graph.</div>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+            st.caption(f"Pool: **{len(pool)}** elements · **{len(el_rels)}** relationships total")
+            return
+
+    visible_els  = [el for el in pool if el["id"] in focus_ids]
+    visible_ids  = {el["id"] for el in visible_els}
+    visible_rels = [
+        r for r in el_rels
+        if r.get("from_element_id") in visible_ids and r.get("to_element_id") in visible_ids
+    ]
+
+    if not visible_els:
+        st.caption("Nothing to show — adjust search or enable 'All'.")
+        return
+
+    try:
+        from pyvis.network import Network
+        import tempfile
+
+        net = Network(height="430px", width="100%", directed=True,
+                      bgcolor="#0e1117", font_color="white")
+        net.barnes_hut()
+
+        etype_colors: dict[str, str] = {}
+
+        for el in visible_els:
+            etype = entity_map.get(el.get("entity_type_id"), "?")
+            if etype not in etype_colors:
+                etype_colors[etype] = _GRAPH_COLORS[len(etype_colors) % len(_GRAPH_COLORS)]
+
+            c      = conn_counts.get(el["id"], 0)
+            size   = 18 + min(c * 4, 32)
+            is_hub = el["id"] == focus_el_id
+
+            fields = el.get("fields") or {}
+            field_lines = "\n".join(
+                f"{k}: {v.get('value', v) if isinstance(v, dict) else v}"
+                for k, v in list(fields.items())[:5]
+            )
+            title = f"[{etype}] {el['name']}\n{c} connection(s)\n{field_lines}"
+
+            net.add_node(
+                el["id"],
+                label=el["name"],
+                title=title,
+                color="#ffffff" if is_hub else etype_colors[etype],
+                size=size + (12 if is_hub else 0),
+                borderWidth=4 if is_hub else 1,
+                font={"color": "#111" if is_hub else "white", "size": 13 if is_hub else 11},
+            )
+
+        for rel in visible_rels:
+            label = rel_type_map.get(rel.get("relationship_type_id"), "")
+            src_c = conn_counts.get(rel.get("from_element_id"), 1)
+            tgt_c = conn_counts.get(rel.get("to_element_id"), 1)
+            width = max(1, min(int((src_c + tgt_c) / 5), 5))
+            net.add_edge(rel["from_element_id"], rel["to_element_id"],
+                         label=label, width=width)
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".html", mode="w") as f:
+            net.save_graph(f.name)
+            html = open(f.name).read()
+            _os.unlink(f.name)
+
+        st.components.v1.html(html, height=450, scrolling=False)
+
+        if etype_colors:
+            legend = " &nbsp;&nbsp; ".join(
+                f"<span style='color:{c};font-weight:bold'>■</span> {t}"
+                for t, c in etype_colors.items()
+            )
+            st.markdown(f"**Legend:** {legend}", unsafe_allow_html=True)
+
+        st.caption(
+            f"**{len(visible_els)}** node(s) · **{len(visible_rels)}** edge(s) "
+            f"· White = selected · tick 'All' to expand"
+        )
+
+    except ImportError:
+        st.json({"visible": [el["name"] for el in visible_els]})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2b. FOCUS MODE NAVIGATOR (standalone Graph tab — full exploration)
 # ══════════════════════════════════════════════════════════════════════════════
 
 def render_focus_graph(graph: dict):
@@ -864,15 +1041,12 @@ with main_col:
     m3.metric("Elements",     len(graph.get("elements", [])))
     m4.metric("Relationships",len(graph.get("element_relationships", [])))
 
-    tab_registry, tab_graph, tab_ontology, tab_ledger = st.tabs(
-        ["🗂 Registry", "🕸 Graph", "🏗 Ontology", "📋 Ledger"]
+    tab_registry, tab_ontology, tab_ledger = st.tabs(
+        ["🗂 Registry & Graph", "🏗 Ontology", "📋 Ledger"]
     )
 
     with tab_registry:
         render_smart_registry(graph)
-
-    with tab_graph:
-        render_focus_graph(graph)
 
     with tab_ontology:
         render_health_dashboard(graph)

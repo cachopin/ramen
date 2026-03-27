@@ -302,7 +302,9 @@ Within a single response, ALWAYS emit actions in this order:
   "fields": { "<field>": { "value": any, "type": "text"|"number"|"date"|"boolean", "description": str } } }
 
 { "type": "create_element_relationship",
-  "from_element": str, "to_element": str, "relationship_type": str, "description": str }
+  "from_element": str, "to_element": str, "relationship_type": str, "description": str,
+  "from_entity_type": str (optional — disambiguates when multiple elements share the same name),
+  "to_entity_type": str   (optional — disambiguates; ALWAYS set when you intend a specific entity type) }
 
 { "type": "create_relationship_type",
   "name": str, "description": str, "from_entity_type": str, "to_entity_type": str }
@@ -810,10 +812,30 @@ def _auto_ensure_rel_type(
 
 # ── Element / entity-type resolution helpers ───────────────────────────────────
 
-def _resolve_elements(name: str, threshold: float = 0.70) -> list[dict]:
+def _resolve_elements(
+    name: str,
+    threshold: float = 0.70,
+    entity_type_id: Optional[int] = None,
+) -> list[dict]:
     if not name:
         return []
-    return db.find_elements_by_name(name, threshold=threshold)
+    results = db.find_elements_by_name(name, threshold=threshold)
+
+    # Prefer exact-name matches so "2026" never resolves to "Training Session March 2026"
+    exact = [r for r in results if r.get("name", "").lower() == name.lower()]
+    if exact:
+        results = exact
+    elif results:
+        # Sort: shorter names first (closer to the search term)
+        results = sorted(results, key=lambda r: len(r.get("name", "")))
+
+    # Filter by entity type when the caller specifies one
+    if entity_type_id is not None:
+        typed = [r for r in results if r.get("entity_type_id") == entity_type_id]
+        if typed:
+            results = typed
+
+    return results
 
 
 def _resolve_entity_type(name: str, cache: dict[str, int]) -> Optional[int]:
@@ -1688,6 +1710,10 @@ def process_input(
         e["name"].lower(): e["id"] for e in db.list_entity_types()
     }
 
+    # Within-batch element cache: key=(name.lower(), entity_type_id) → element dict
+    # Prevents the same element being created twice when two actions reference it.
+    _created_this_batch: dict[tuple, dict] = {}
+
     for action in actions:
         if not isinstance(action, dict):
             continue
@@ -1840,56 +1866,77 @@ def process_input(
                     f"📋 Registered **\"{resolved_type_name}\"** as a new category.\n"
                 )
 
-            check = reconcile_element_semantic(element_name, entity_type_id)
-
-            if check["verdict"] == "update":
-                result["mode"] = "update"
-                matched_el = check["match"] or {}
-                element_id = matched_el.get("id")
-                current_fields = matched_el.get("fields") or {}
+            # Within-batch dedup: if we already created this element earlier in
+            # the same action list, update it instead of creating a duplicate.
+            _batch_key = (element_name.lower(), entity_type_id)
+            if _batch_key in _created_this_batch:
+                existing_batch_el = _created_this_batch[_batch_key]
+                element_id = existing_batch_el.get("id")
                 enriched_new, new_keys = compute_update_delta(
-                    current_fields, raw_fields, element_name, resolved_type_name
+                    existing_batch_el.get("fields") or {}, raw_fields, element_name, resolved_type_name
                 )
-                db.update_element_fields(element_id, enriched_new)
-                sim_pct = f"{check['similarity']:.0%}"
                 if new_keys:
-                    key_list = ", ".join(f"`{k}`" for k in new_keys)
-                    messages.append(
-                        type_note +
-                        f"🔄 Updated **\"{matched_el.get('name', element_name)}\"** "
-                        f"({sim_pct} match) — added: {key_list}"
-                    )
-                else:
-                    messages.append(
-                        type_note +
-                        f"🔄 **\"{matched_el.get('name', element_name)}\"** ({sim_pct} match) "
-                        f"already up to date — no new fields."
-                    )
-            else:
-                result["mode"] = "create"
-                enriched_fields = enrich_fields(raw_fields, element_name, resolved_type_name)
-                db.create_element(element_name, entity_type_id, enriched_fields)
-
-                field_lines = []
-                for k, v in enriched_fields.items():
-                    ftype = v.get("type", "text") if isinstance(v, dict) else "text"
-                    fval = v.get("value", "") if isinstance(v, dict) else v
-                    fdesc = v.get("description", "") if isinstance(v, dict) else ""
-                    field_lines.append(f"  - **{k}** `[{ftype}]`: `{fval}` — {fdesc}")
-
-                hint = ""
-                if check.get("match"):
-                    hint = (
-                        f"\n💡 **\"{check['match'].get('name')}\"** looks similar "
-                        f"({check['similarity']:.0%}). "
-                        f"Say **'merge {element_name}'** if they're the same entity."
-                    )
+                    db.update_element_fields(element_id, enriched_new)
                 messages.append(
                     type_note +
-                    f"✅ Created **\"{element_name}\"** (type: {resolved_type_name}).\n"
-                    + ("\n".join(field_lines) if field_lines else "")
-                    + hint
+                    f"🔄 **\"{element_name}\"** already created this batch — merged fields."
                 )
+                result["mode"] = "update"
+            else:
+                check = reconcile_element_semantic(element_name, entity_type_id)
+
+                if check["verdict"] == "update":
+                    result["mode"] = "update"
+                    matched_el = check["match"] or {}
+                    element_id = matched_el.get("id")
+                    current_fields = matched_el.get("fields") or {}
+                    enriched_new, new_keys = compute_update_delta(
+                        current_fields, raw_fields, element_name, resolved_type_name
+                    )
+                    db.update_element_fields(element_id, enriched_new)
+                    # Register in batch cache using existing element
+                    _created_this_batch[_batch_key] = {**matched_el, "id": element_id}
+                    sim_pct = f"{check['similarity']:.0%}"
+                    if new_keys:
+                        key_list = ", ".join(f"`{k}`" for k in new_keys)
+                        messages.append(
+                            type_note +
+                            f"🔄 Updated **\"{matched_el.get('name', element_name)}\"** "
+                            f"({sim_pct} match) — added: {key_list}"
+                        )
+                    else:
+                        messages.append(
+                            type_note +
+                            f"🔄 **\"{matched_el.get('name', element_name)}\"** ({sim_pct} match) "
+                            f"already up to date — no new fields."
+                        )
+                else:
+                    result["mode"] = "create"
+                    enriched_fields = enrich_fields(raw_fields, element_name, resolved_type_name)
+                    new_el = db.create_element(element_name, entity_type_id, enriched_fields)
+                    if new_el and isinstance(new_el, dict):
+                        _created_this_batch[_batch_key] = new_el
+
+                    field_lines = []
+                    for k, v in enriched_fields.items():
+                        ftype = v.get("type", "text") if isinstance(v, dict) else "text"
+                        fval = v.get("value", "") if isinstance(v, dict) else v
+                        fdesc = v.get("description", "") if isinstance(v, dict) else ""
+                        field_lines.append(f"  - **{k}** `[{ftype}]`: `{fval}` — {fdesc}")
+
+                    hint = ""
+                    if check.get("match"):
+                        hint = (
+                            f"\n💡 **\"{check['match'].get('name')}\"** looks similar "
+                            f"({check['similarity']:.0%}). "
+                            f"Say **'merge {element_name}'** if they're the same entity."
+                        )
+                    messages.append(
+                        type_note +
+                        f"✅ Created **\"{element_name}\"** (type: {resolved_type_name}).\n"
+                        + ("\n".join(field_lines) if field_lines else "")
+                        + hint
+                    )
 
         # ── Bulk Update (update_set) ───────────────────────────────────────────
         elif atype == "update_set":
@@ -2018,8 +2065,24 @@ def process_input(
             rel_type_name = action.get("relationship_type", "RELATED_TO")
             description = action.get("description", "")
 
-            from_candidates = _resolve_elements(from_name)
-            to_candidates = _resolve_elements(to_name)
+            # Optional entity type hints for disambiguation
+            _from_et_name = action.get("from_entity_type", "")
+            _to_et_name   = action.get("to_entity_type", "")
+            _from_et_id = _resolve_entity_type(_from_et_name, entity_type_cache) if _from_et_name else None
+            _to_et_id   = _resolve_entity_type(_to_et_name,   entity_type_cache) if _to_et_name   else None
+
+            # Also check batch cache for elements created earlier in this batch
+            _batch_from = _created_this_batch.get((from_name.lower(), _from_et_id))
+            _batch_to   = _created_this_batch.get((to_name.lower(),   _to_et_id))
+
+            from_candidates = (
+                [_batch_from] if _batch_from
+                else _resolve_elements(from_name, entity_type_id=_from_et_id)
+            )
+            to_candidates = (
+                [_batch_to] if _batch_to
+                else _resolve_elements(to_name, entity_type_id=_to_et_id)
+            )
 
             # Auto-create missing elements rather than silently failing
             if not from_candidates:

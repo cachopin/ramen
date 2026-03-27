@@ -335,8 +335,12 @@ Within a single response, ALWAYS emit actions in this order:
 
 ━━━ DIRECTIVE 11 — UNCONNECTED ELEMENT QUERIES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+TRIGGER PHRASES: "not part of", "not connected to", "not linked to", "not attached to",
+"not in", "without a connection", "missing a link", "no relationship to", "not associated".
+
 When the user asks for elements that are NOT connected/linked/attached to another element:
-→ Use a query plan with FILTER_UNCONNECTED after FILTER_ELEMENTS.
+→ ALWAYS emit a query action with FILTER_UNCONNECTED in the plan.
+→ Do NOT emit FILTER_ELEMENTS alone — add FILTER_UNCONNECTED to remove already-connected ones.
 
 FILTER_UNCONNECTED schema:
 { "step": N, "operation": "FILTER_UNCONNECTED",
@@ -344,10 +348,20 @@ FILTER_UNCONNECTED schema:
   "direction": "to"|"from"|"any" ← "to" = result has edge TO anchor, "from" = anchor has edge TO result
 }
 
+══ EXAMPLE: "Which hotels are not part of the hotel's division?" ══
+step 1: FILTER_ELEMENTS  entity_type="Hotel"  conditions=[]
+step 2: FILTER_UNCONNECTED  anchor_element="Hotels Division"  direction="to"
+step 3: ANSWER  format="Hotels not linked to Hotels Division"
+
 ══ EXAMPLE: "Which hotels are not connected to Hotels Division?" ══
 step 1: FILTER_ELEMENTS  entity_type="Hotel"  conditions=[]
 step 2: FILTER_UNCONNECTED  anchor_element="Hotels Division"  direction="to"
 step 3: ANSWER  format="Hotels not linked to Hotels Division"
+
+══ EXAMPLE: "All hotels not attached to a division" ══
+step 1: FILTER_ELEMENTS  entity_type="Hotel"  conditions=[]
+step 2: FILTER_UNCONNECTED  anchor_element="Hotels Division"  direction="to"
+step 3: ANSWER
 
 ══ EXAMPLE: "Show divisions with no employees" ══
 step 1: FILTER_ELEMENTS  entity_type="Division"  conditions=[]
@@ -1011,6 +1025,8 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
     calc_result: Any = None
     calc_field: str = ""
     calc_agg: str = ""
+    _filter_unconnected_applied: bool = False
+    _filter_unconnected_anchor: str = ""
 
     for step in plan:
         op = step.get("operation", "")
@@ -1154,6 +1170,8 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
 
                 before = len(result_set)
                 result_set = [e for e in result_set if e["id"] not in connected_ids]
+                _filter_unconnected_applied = True
+                _filter_unconnected_anchor = anchor_name
                 print(f"[FILTER_UNCONNECTED] anchor='{anchor_name}' direction={direction} — {before} → {len(result_set)} element(s)", flush=True)
 
         elif op == "CALCULATE":
@@ -1195,10 +1213,20 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
 
     if result_set:
         el_names = [f"**{e['name']}**" for e in result_set[:10]]
-        return (
+        base_msg = (
             f"Found **{len(result_set)} element(s)** matching your query:\n"
             + ", ".join(el_names)
             + ("…" if len(result_set) > 10 else "")
+        )
+        if _filter_unconnected_applied:
+            return base_msg + f"\n\n_(These elements have no connection to **\"{_filter_unconnected_anchor}\"**)_"
+        return base_msg
+
+    # 0-result case: give a meaningful answer instead of generic "not found"
+    if _filter_unconnected_applied:
+        return (
+            f"✅ All elements in this set are already connected to **\"{_filter_unconnected_anchor}\"** — "
+            f"no unconnected elements found."
         )
 
     return "No matching elements found for this query."
@@ -1607,5 +1635,42 @@ def process_input(
                 f"🤷 {action.get('message', 'I did not understand that. Please rephrase.')}"
             )
 
-    result["message"] = "\n\n".join(messages) if messages else "No actions detected."
+    if messages:
+        result["message"] = "\n\n".join(messages)
+    else:
+        # No actions were produced — if the input looks like a question,
+        # route it directly to the LLM answerer with the full graph context.
+        _question_signals = [
+            "which", "what", "who", "how", "where", "when", "list", "show me",
+            "find", "are there", "tell me", "count", "?", "give me", "do we",
+            "is there", "not connected", "not linked", "not attached", "not part",
+            "without", "missing", "no connection",
+        ]
+        is_question = any(sig in user_text.lower() for sig in _question_signals)
+        if is_question:
+            def _full_slice_fallback() -> dict:
+                all_els = db.list_elements()
+                all_rts = db.list_relationship_types()
+                all_raw_rels = db.list_element_relationships()
+                el_name_map_fb = {e["id"]: e["name"] for e in all_els}
+                rt_name_map_fb = {r["id"]: r["name"] for r in all_rts}
+                return {
+                    "entity_types": db.list_entity_types(),
+                    "relationship_types": all_rts,
+                    "elements": all_els,
+                    "relationships": [
+                        {
+                            "from": el_name_map_fb.get(r["from_element_id"], f"id:{r['from_element_id']}"),
+                            "type": rt_name_map_fb.get(r["relationship_type_id"], "UNKNOWN"),
+                            "to": el_name_map_fb.get(r["to_element_id"], f"id:{r['to_element_id']}"),
+                        }
+                        for r in all_raw_rels
+                    ],
+                }
+            print(f"[FALLBACK] No actions generated for question — routing to LLM answerer", flush=True)
+            result["mode"] = "query"
+            answer = answer_query(user_text, _full_slice_fallback())
+            result["message"] = f"**Answer:** {answer}"
+        else:
+            result["message"] = "No actions detected."
     return result

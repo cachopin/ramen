@@ -172,20 +172,31 @@ def render_graph_visual(graph: dict):
         key="graph_search",
     )
 
-    selected_el = None
+    # IDs of all highlighted elements (supports highlighting duplicates simultaneously)
+    highlighted_ids: set[int] = set()
+    selected_el = None  # single element for detail panel
+
     if search_term:
         term_lower = search_term.lower()
         matched = [el for el in elements if term_lower in el["name"].lower()]
-        if len(matched) == 1:
-            selected_el = matched[0]
-        elif len(matched) > 1:
-            chosen_name = st.selectbox(
-                f"{len(matched)} matches — pick one:",
-                [el["name"] for el in matched],
-                key="graph_select",
-            )
-            selected_el = next((el for el in matched if el["name"] == chosen_name), None)
-        elif search_term:
+        if matched:
+            highlighted_ids = {el["id"] for el in matched}
+            if len(matched) == 1:
+                selected_el = matched[0]
+            else:
+                # Build disambiguated labels: include entity type and id for true duplicates
+                def _el_label(el: dict) -> str:
+                    etype = entity_map.get(el.get("entity_type_id"), "?")
+                    return f"{el['name']}  [{etype}, id:{el['id']}]"
+                labels = [_el_label(el) for el in matched]
+                chosen_label = st.selectbox(
+                    f"{len(matched)} matches — select one for details:",
+                    labels,
+                    key="graph_select",
+                )
+                chosen_idx = labels.index(chosen_label)
+                selected_el = matched[chosen_idx]
+        else:
             st.caption("No elements match that search.")
 
     # ── Entity type filter checkboxes ──────────────────────────────────────────
@@ -235,14 +246,14 @@ def render_graph_visual(graph: dict):
         net.barnes_hut()
 
         etype_colors: dict[str, str] = {}
-        selected_id = selected_el["id"] if selected_el else None
 
         for el in visible_elements:
             etype = entity_map.get(el.get("entity_type_id"), "?")
             if etype not in etype_colors:
                 etype_colors[etype] = _GRAPH_COLORS[len(etype_colors) % len(_GRAPH_COLORS)]
 
-            is_selected = (el["id"] == selected_id)
+            is_highlighted = el["id"] in highlighted_ids
+            is_selected = (selected_el is not None and el["id"] == selected_el["id"])
 
             # Hover tooltip: show key fields
             fields = el.get("fields") or {}
@@ -252,15 +263,33 @@ def render_graph_visual(graph: dict):
             )
             title = f"Type: {etype}\n{field_lines}" if field_lines else f"Type: {etype}"
 
+            if is_selected:
+                node_color = "#ffffff"
+                node_size = 35
+                border_width = 5
+                font_color = "#111"
+                font_size = 15
+            elif is_highlighted:
+                node_color = "#ffe066"  # yellow highlight for other matches
+                node_size = 28
+                border_width = 3
+                font_color = "#111"
+                font_size = 13
+            else:
+                node_color = etype_colors[etype]
+                node_size = 18
+                border_width = 1
+                font_color = "white"
+                font_size = 12
+
             net.add_node(
                 el["id"],
                 label=el["name"],
                 title=title,
-                color="#ffffff" if is_selected else etype_colors[etype],
-                size=35 if is_selected else 18,
-                borderWidth=5 if is_selected else 1,
-                font={"color": "#111" if is_selected else "white",
-                      "size": 15 if is_selected else 12},
+                color=node_color,
+                size=node_size,
+                borderWidth=border_width,
+                font={"color": font_color, "size": font_size},
             )
 
         for rel in visible_rels:
@@ -275,6 +304,11 @@ def render_graph_visual(graph: dict):
             net.save_graph(f.name)
             html = open(f.name).read()
             _os.unlink(f.name)
+
+        # Embed filter state + highlight state into the HTML so Streamlit's iframe
+        # detects the change and re-renders when checkboxes or search changes.
+        filter_fingerprint = ",".join(sorted(active_types)) + "|" + ",".join(str(i) for i in sorted(highlighted_ids))
+        html = html.replace("</body>", f"<!-- ramen:{filter_fingerprint} --></body>")
 
         st.components.v1.html(html, height=480, scrolling=False)
 

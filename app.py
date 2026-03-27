@@ -176,7 +176,7 @@ def render_sidecar(element: dict, graph: dict):
         unsafe_allow_html=True,
     )
 
-    sc_fields, sc_out, sc_in, sc_link = st.tabs(["Fields", "↗ Outbound", "↙ Inbound", "＋ Quick Link"])
+    sc_fields, sc_rels, sc_link = st.tabs(["Fields", "↕ Relations", "＋ Quick Link"])
 
     with sc_fields:
         fields = element.get("fields") or {}
@@ -204,46 +204,49 @@ def render_sidecar(element: dict, graph: dict):
     inbound  = [r for r in el_rels if r.get("to_element_id")   == sel_id]
     el_by_id = {el["id"]: el for el in all_els}
 
-    with sc_out:
-        if outbound:
+    with sc_rels:
+        if not outbound and not inbound:
+            st.info("No relationships recorded for this element.")
+        else:
+            # Build a unified list: outbound first, then inbound
+            # Each entry: (direction, rel_label, nb_id, nb_el, nb_name, i_key)
+            rel_entries = []
             for i, r in enumerate(outbound):
-                nb_id    = r.get("to_element_id")
-                nb_el    = el_by_id.get(nb_id)
-                nb_name  = el_name_map.get(nb_id, "?")
-                rt       = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                nb_id   = r.get("to_element_id")
+                nb_el   = el_by_id.get(nb_id)
+                nb_name = el_name_map.get(nb_id, "?")
+                rt      = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
                 to_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
-                exp_label = f"→ {rt} → **{nb_name}** _{to_etype}_"
-                with st.expander(exp_label, expanded=False):
-                    if nb_el:
-                        _render_element_fields_inline(nb_el)
-                        if st.button(
-                            f"Navigate to {nb_name} →",
-                            key=f"nav_out_{sel_id}_{nb_id}_{i}",
-                            use_container_width=True,
-                        ):
-                            st.session_state.active_element_id = nb_id
-                            st.session_state.nav_override = True
-                            st.rerun()
-                    else:
-                        st.caption("Element not found.")
-        else:
-            st.info("No outbound relationships.")
-
-    with sc_in:
-        if inbound:
+                rel_entries.append(("out", rt, nb_id, nb_el, nb_name, to_etype, f"out_{sel_id}_{nb_id}_{i}"))
             for i, r in enumerate(inbound):
-                nb_id      = r.get("from_element_id")
-                nb_el      = el_by_id.get(nb_id)
-                nb_name    = el_name_map.get(nb_id, "?")
-                rt         = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
-                from_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
-                exp_label  = f"**{nb_name}** _{from_etype}_ → {rt} → (this)"
+                nb_id   = r.get("from_element_id")
+                nb_el   = el_by_id.get(nb_id)
+                nb_name = el_name_map.get(nb_id, "?")
+                rt      = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                fr_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
+                rel_entries.append(("in", rt, nb_id, nb_el, nb_name, fr_etype, f"in_{sel_id}_{nb_id}_{i}"))
+
+            for direction, rt, nb_id, nb_el, nb_name, etype_label, ukey in rel_entries:
+                if direction == "out":
+                    badge_html = (
+                        "<span style='background:#1a3a5c;color:#4f9ef7;border-radius:4px;"
+                        "padding:1px 7px;font-size:0.75rem;font-weight:700;margin-right:6px'>↗ OUT</span>"
+                    )
+                    exp_label = f"→ {rt} → **{nb_name}** _{etype_label}_"
+                else:
+                    badge_html = (
+                        "<span style='background:#3a1a1a;color:#f77a4f;border-radius:4px;"
+                        "padding:1px 7px;font-size:0.75rem;font-weight:700;margin-right:6px'>↙ IN</span>"
+                    )
+                    exp_label = f"**{nb_name}** _{etype_label}_ → {rt} →"
+
+                st.markdown(badge_html, unsafe_allow_html=True)
                 with st.expander(exp_label, expanded=False):
                     if nb_el:
                         _render_element_fields_inline(nb_el)
                         if st.button(
                             f"Navigate to {nb_name} →",
-                            key=f"nav_in_{sel_id}_{nb_id}_{i}",
+                            key=f"nav_{ukey}",
                             use_container_width=True,
                         ):
                             st.session_state.active_element_id = nb_id
@@ -251,8 +254,6 @@ def render_sidecar(element: dict, graph: dict):
                             st.rerun()
                     else:
                         st.caption("Element not found.")
-        else:
-            st.info("No inbound relationships.")
 
     with sc_link:
         st.markdown("**Quick-link this element to another node**")
@@ -312,13 +313,16 @@ def render_smart_registry(graph: dict):
                 st.rerun()
 
     with ms_col:
+        # Restore previously-selected types (filtered to types that still exist)
+        _prior = [t for t in st.session_state.get("reg_type_ms", []) if t in all_type_names]
         selected_types: list[str] = st.multiselect(
             "types",
             options=all_type_names,
-            key="reg_type_ms",
+            default=_prior,
             label_visibility="collapsed",
             placeholder="Select entity types to load elements…",
         )
+        st.session_state["reg_type_ms"] = selected_types
 
     # ── Search bar ─────────────────────────────────────────────────────────────
     global_search = st.text_input(
@@ -739,6 +743,7 @@ with chat_col:
             try:
                 history = st.session_state.messages[:-1]
 
+                _focused_id = st.session_state.get("active_element_id")
                 if st.session_state.pending_request and st.session_state.pending_actions:
                     if _is_confirmation(user_input):
                         result = brain.process_input(
@@ -746,6 +751,7 @@ with chat_col:
                             chat_history=history,
                             confirmed=True,
                             pending_actions=st.session_state.pending_actions,
+                            focused_element_id=_focused_id,
                         )
                         st.session_state.pending_request = None
                         st.session_state.pending_actions = None
@@ -761,9 +767,13 @@ with chat_col:
                     else:
                         st.session_state.pending_request = None
                         st.session_state.pending_actions = None
-                        result = brain.process_input(user_input, chat_history=history)
+                        result = brain.process_input(
+                            user_input, chat_history=history, focused_element_id=_focused_id
+                        )
                 else:
-                    result = brain.process_input(user_input, chat_history=history)
+                    result = brain.process_input(
+                        user_input, chat_history=history, focused_element_id=_focused_id
+                    )
 
                 if result.get("pending_confirmation"):
                     st.session_state.pending_request = user_input

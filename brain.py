@@ -501,37 +501,85 @@ def _build_light_context() -> dict:
     }
 
 
-def _build_relevant_context(user_text: str) -> dict:
+def _build_relevant_context(user_text: str, focused_element_id: Optional[int] = None) -> dict:
     """
     Semantic pre-search context builder.
 
-    1. Embed the raw user query.
-    2. Find the top 1-3 most relevant entity types (wide threshold ~0.25).
-    3. For each, pull the top 7 most relevant elements within that type.
-    4. Merge: semantically relevant elements first, then fill remaining
-       slots (up to 60 total) with recently-created elements as a safety net.
-    Falls back to the static recency-based context on any error.
+    Priority order when a focused element is active:
+      1. The focused element itself (user is looking at it)
+      2. Its direct neighbors (outbound + inbound connections)
+      3. Other elements of the same entity type
+      4. Semantically relevant elements (embedding search)
+      5. Recently-created elements (recency fill up to 60 total)
+
+    Without a focused element falls back to semantic search + recency fill.
     """
     entities = db.list_entity_types()
     rel_types = db.list_relationship_types()
     entity_type_names = [e["name"] for e in entities]
     rel_type_names = [r["name"] for r in rel_types]
-
-    # Build an id → name map for logging
     et_id_to_name = {e["id"]: e["name"] for e in entities}
 
+    relevant_names: list[str] = []
+    seen: set[str] = set()
+    focused_element_name: Optional[str] = None
+    focused_element_type: Optional[str] = None
+
+    # Fetch all elements once — used for neighborhood + recency fill
+    all_elements = db.list_elements()
+    el_by_id = {el["id"]: el for el in all_elements}
+
+    # ── Step 0: Inject focused element + its neighborhood first ────────────────
+    if focused_element_id:
+        try:
+            focused_el = db.get_element(focused_element_id)
+            if focused_el:
+                focused_element_name = focused_el.get("name", "")
+                focused_element_type = et_id_to_name.get(focused_el.get("entity_type_id"), "")
+                if focused_element_name and focused_element_name not in seen:
+                    relevant_names.append(focused_element_name)
+                    seen.add(focused_element_name)
+
+                # Direct neighbors (outbound + inbound)
+                all_rels = db.list_element_relationships()
+                neighbor_ids: set[int] = set()
+                for r in all_rels:
+                    if r.get("from_element_id") == focused_element_id:
+                        neighbor_ids.add(r.get("to_element_id"))
+                    elif r.get("to_element_id") == focused_element_id:
+                        neighbor_ids.add(r.get("from_element_id"))
+
+                for nid in neighbor_ids:
+                    nb = el_by_id.get(nid)
+                    if nb:
+                        name = nb.get("name", "")
+                        if name and name not in seen:
+                            relevant_names.append(name)
+                            seen.add(name)
+
+                # Same-type elements
+                focused_et_id = focused_el.get("entity_type_id")
+                for el in all_elements:
+                    if el.get("entity_type_id") == focused_et_id:
+                        name = el.get("name", "")
+                        if name and name not in seen:
+                            relevant_names.append(name)
+                            seen.add(name)
+
+                print(
+                    f"[PRE-SEARCH] Focused on '{focused_element_name}' ({focused_element_type}) "
+                    f"with {len(neighbor_ids)} neighbor(s) pinned.",
+                    flush=True,
+                )
+        except Exception as e:
+            print(f"[PRE-SEARCH] focused element lookup failed: {e}", flush=True)
+
+    # ── Step 1: Semantic search across entity types ─────────────────────────────
     try:
         query_embedding = db.embed(user_text[:500])
-
-        # Step 1: find most relevant entity types (permissive threshold)
         top_entity_types = db.semantic_search_entity_types(
             query_embedding, threshold=0.25, count=3
         )
-
-        relevant_names: list[str] = []
-        seen: set[str] = set()
-
-        # Step 2: for each relevant type, pull its most relevant elements
         for et in top_entity_types:
             et_id = et.get("id")
             if not et_id:
@@ -545,50 +593,59 @@ def _build_relevant_context(user_text: str) -> dict:
                     relevant_names.append(name)
                     seen.add(name)
 
-        if relevant_names:
+        if not focused_element_id and relevant_names:
             type_labels = [et_id_to_name.get(et.get("id"), "?") for et in top_entity_types]
             print(
                 f"[PRE-SEARCH] {len(relevant_names)} relevant element(s) "
                 f"across type(s): {type_labels}",
                 flush=True,
             )
-
-        # Step 3: fill remaining slots with recently-created elements
-        all_elements = db.list_elements()
-        for el in all_elements:
-            if len(relevant_names) >= 60:
-                break
-            name = el.get("name", "")
-            if name and name not in seen:
-                relevant_names.append(name)
-                seen.add(name)
-
-        return {
-            "entity_type_names": entity_type_names,
-            "relationship_type_names": rel_type_names,
-            "all_element_names": relevant_names,
-            "context_mode": "relevant" if relevant_names else "recent",
-        }
-
     except Exception as e:
-        print(f"[PRE-SEARCH] error: {e} — falling back to static context", flush=True)
-        elements = db.list_elements()
-        return {
-            "entity_type_names": entity_type_names,
-            "relationship_type_names": rel_type_names,
-            "all_element_names": [el["name"] for el in elements[:60]],
-            "context_mode": "recent (fallback)",
-        }
+        print(f"[PRE-SEARCH] semantic search error: {e}", flush=True)
+
+    # ── Step 2: Recency fill up to 60 total ────────────────────────────────────
+    for el in all_elements:
+        if len(relevant_names) >= 60:
+            break
+        name = el.get("name", "")
+        if name and name not in seen:
+            relevant_names.append(name)
+            seen.add(name)
+
+    return {
+        "entity_type_names": entity_type_names,
+        "relationship_type_names": rel_type_names,
+        "all_element_names": relevant_names,
+        "context_mode": "relevant" if relevant_names else "recent",
+        "focused_element_name": focused_element_name,
+        "focused_element_type": focused_element_type,
+    }
 
 
 def parse_intent(user_text: str, light_context: dict, history: list[dict]) -> dict:
     ctx_mode = light_context.get("context_mode", "recent")
     elements_label = (
-        "Known elements (semantically relevant to this query)"
-        if ctx_mode == "relevant"
-        else "Known elements"
+        "Known elements (focused element + neighbors + same-type + semantic matches)"
+        if light_context.get("focused_element_name")
+        else (
+            "Known elements (semantically relevant to this query)"
+            if ctx_mode == "relevant"
+            else "Known elements"
+        )
     )
+
+    focused_hint = ""
+    if light_context.get("focused_element_name"):
+        focused_hint = (
+            f"CURRENTLY FOCUSED ELEMENT: \"{light_context['focused_element_name']}\""
+            f" (type: {light_context.get('focused_element_type', '?')})\n"
+            f"The user is actively viewing this element. Their prompt very likely concerns it "
+            f"or one of its direct neighbors. Prioritize updating/querying this element before "
+            f"creating new ones.\n\n"
+        )
+
     context = (
+        f"{focused_hint}"
         f"Known entity types: {light_context.get('entity_type_names', [])}\n"
         f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
         f"{elements_label}: {light_context.get('all_element_names', [])}"
@@ -1524,6 +1581,7 @@ def process_input(
     chat_history: Optional[list[dict]] = None,
     confirmed: bool = False,
     pending_actions: Optional[list[dict]] = None,
+    focused_element_id: Optional[int] = None,
 ) -> dict:
     """
     Main entry point.
@@ -1539,7 +1597,7 @@ def process_input(
     if confirmed and pending_actions:
         actions = list(pending_actions)
     else:
-        light_ctx = _build_relevant_context(user_text)
+        light_ctx = _build_relevant_context(user_text, focused_element_id=focused_element_id)
         try:
             plan = parse_intent(user_text, light_ctx, history)
         except Exception as e:

@@ -399,13 +399,22 @@ def render_smart_registry(graph: dict):
     display_df = df.drop(columns=["__id"])
 
     # ── Row-selectable table ───────────────────────────────────────────────────
+    # When nav_override is active (graph-click navigation), the table's
+    # remembered row-index is stale: adding a new entity type to the filter
+    # reshuffles the rows, so index-0 could now point to the wrong element.
+    # Fix: use a unique key (including the destination element ID) to render a
+    # fresh table with no stale selection on every programmatic navigation.
+    _is_nav = st.session_state.get("nav_override", False)
+    _nav_target = st.session_state.get("active_element_id") if _is_nav else None
+    _table_key = f"registry_table_nav_{_nav_target}" if _is_nav else "registry_table"
+
     selection = st.dataframe(
         display_df,
         use_container_width=True,
         hide_index=True,
         selection_mode="single-row",
         on_select="rerun",
-        key="registry_table",
+        key=_table_key,
     )
 
     selected_rows = []
@@ -416,11 +425,11 @@ def render_smart_registry(graph: dict):
 
     # ── Relational Sidecar ─────────────────────────────────────────────────────
     # Priority:
-    #   1. nav_override (Navigate button just clicked) — beats stale table selection
+    #   1. nav_override (graph navigation) — use active_element_id, ignore stale table
     #   2. row selected in table
-    #   3. previously active element
+    #   3. previously active element (sticky across reruns)
     sidecar_id: int | None = None
-    if st.session_state.get("nav_override"):
+    if _is_nav:
         sidecar_id = st.session_state.active_element_id
         st.session_state.nav_override = False          # consume the flag
     elif selected_rows:
@@ -843,7 +852,32 @@ def render_health_dashboard(graph: dict):
 
     st.subheader("📊 Data Completeness")
 
-    for et in entities:
+    # ── Entity type filter ─────────────────────────────────────────────────────
+    all_et_names = [e["name"] for e in entities]
+    _ont_prior = [t for t in st.session_state.get("ont_type_ms", all_et_names) if t in all_et_names]
+    oc1, oc2, oc3 = st.columns([5, 1, 1])
+    with oc1:
+        ont_selected = st.multiselect(
+            "ont_filter",
+            options=all_et_names,
+            default=_ont_prior,
+            placeholder="Filter entity types…",
+            label_visibility="collapsed",
+            key="ont_type_ms",
+        )
+    with oc2:
+        if st.button("All", key="ont_all", use_container_width=True):
+            st.session_state["ont_type_ms"] = list(all_et_names)
+            st.rerun()
+    with oc3:
+        if st.button("Clear", key="ont_clear", use_container_width=True):
+            st.session_state["ont_type_ms"] = []
+            st.rerun()
+
+    ont_selected_set = set(ont_selected) if ont_selected else set(all_et_names)
+    entities_shown = [e for e in entities if e["name"] in ont_selected_set]
+
+    for et in entities_shown:
         et_els = [el for el in elements if el.get("entity_type_id") == et["id"]]
         count  = len(et_els)
 

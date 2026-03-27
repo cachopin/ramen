@@ -63,7 +63,7 @@ with logo_col:
     else:
         st.markdown("🍜")
 with title_col:
-    st.title("Ramen — Knowledge State Machine")
+    st.title("RAMEN: Relational Agentic Memory & Emergent Network")
     st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")
 
 chat_col, graph_col = st.columns([1, 2], gap="large")

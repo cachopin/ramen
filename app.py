@@ -55,10 +55,12 @@ def _is_rejection(text: str) -> bool:
 # ── Layout ─────────────────────────────────────────────────────────────────────
 logo_col, title_col = st.columns([0.2, 1], vertical_alignment="center")
 with logo_col:
-    try:
-        with open("artifacts/ramen-app/public/ramen_logo.png", "rb") as f:
-            st.image(f, width=100)
-    except FileNotFoundError:
+    import os as _os
+    _logo_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "artifacts", "ramen-app", "public", "ramen_logo.png")
+    if _os.path.exists(_logo_path):
+        with open(_logo_path, "rb") as _f:
+            st.image(_f.read(), width=100)
+    else:
         st.markdown("🍜")
 with title_col:
     st.title("Ramen — Knowledge State Machine")

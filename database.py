@@ -440,6 +440,21 @@ def create_element_relationship(
     description: str,
 ) -> dict:
     client = get_client()
+    # Idempotency check: skip if this exact edge already exists
+    try:
+        existing = (
+            client.table("element_relationships")
+            .select("id")
+            .eq("from_element_id", from_element_id)
+            .eq("to_element_id", to_element_id)
+            .eq("relationship_type_id", relationship_type_id)
+            .execute()
+        )
+        if existing.data:
+            return existing.data[0]  # already exists — return it, don't duplicate
+    except Exception:
+        pass
+
     res = (
         client.table("element_relationships")
         .insert(

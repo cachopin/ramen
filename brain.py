@@ -1601,19 +1601,53 @@ def process_input(
                     )
                     continue
 
-            el_from = from_candidates[0]
-            el_to = to_candidates[0]
-
+            # Resolve relationship type first (needs entity type IDs from any candidate)
+            _temp_from = from_candidates[0]
+            _temp_to = to_candidates[0]
             rel_id, rel_was_created = _auto_ensure_rel_type(
                 rel_type_name,
-                el_from.get("entity_type_id", 1),
-                el_to.get("entity_type_id", 1),
+                _temp_from.get("entity_type_id", 1),
+                _temp_to.get("entity_type_id", 1),
             )
-
             rel_note = (
                 f"📋 Registered new relationship type **\"{rel_type_name.upper()}\"**.\n"
                 if rel_was_created else ""
             )
+
+            # ── Duplicate-aware candidate selection ─────────────────────────────
+            # When multiple elements share the same name (duplicates), prefer the one
+            # that is NOT already connected to the target — avoid re-creating an
+            # existing relationship on the wrong (already-linked) copy.
+            _existing_rels = db.list_element_relationships()
+            _to_ids = {el["id"] for el in to_candidates}
+
+            def _already_linked(from_id: int) -> bool:
+                return any(
+                    r["from_element_id"] == from_id and r["to_element_id"] in _to_ids
+                    for r in _existing_rels
+                )
+
+            # Also check the reverse direction (to_candidates → from_candidates)
+            _from_ids = {el["id"] for el in from_candidates}
+
+            def _already_linked_reverse(to_id: int) -> bool:
+                return any(
+                    r["from_element_id"] in _from_ids and r["to_element_id"] == to_id
+                    for r in _existing_rels
+                )
+
+            unconnected_froms = [el for el in from_candidates if not _already_linked(el["id"])]
+            unconnected_tos = [el for el in to_candidates if not _already_linked_reverse(el["id"])]
+
+            if not unconnected_froms:
+                messages.append(
+                    f"ℹ️ **\"{from_name}\"** → **\"{to_name}\"** via **{rel_type_name.upper()}** "
+                    f"already exists — skipped."
+                )
+                continue
+
+            el_from = unconnected_froms[0]
+            el_to = (unconnected_tos[0] if unconnected_tos else to_candidates[0])
 
             sub_msgs = _smart_create_relationship(
                 el_from["id"], el_to["id"], rel_id, rel_type_name,

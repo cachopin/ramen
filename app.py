@@ -209,24 +209,24 @@ def render_sidecar(element: dict, graph: dict):
             st.info("No relationships recorded for this element.")
         else:
             # Build a unified list: outbound first, then inbound
-            # Each entry: (direction, rel_label, nb_id, nb_el, nb_name, i_key)
+            # Each entry: (direction, rt, nb_id, nb_el, nb_name, etype_label, ukey, raw_rel)
             rel_entries = []
             for i, r in enumerate(outbound):
-                nb_id   = r.get("to_element_id")
-                nb_el   = el_by_id.get(nb_id)
-                nb_name = el_name_map.get(nb_id, "?")
-                rt      = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                nb_id    = r.get("to_element_id")
+                nb_el    = el_by_id.get(nb_id)
+                nb_name  = el_name_map.get(nb_id, "?")
+                rt       = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
                 to_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
-                rel_entries.append(("out", rt, nb_id, nb_el, nb_name, to_etype, f"out_{sel_id}_{nb_id}_{i}"))
+                rel_entries.append(("out", rt, nb_id, nb_el, nb_name, to_etype, f"out_{sel_id}_{nb_id}_{i}", r))
             for i, r in enumerate(inbound):
-                nb_id   = r.get("from_element_id")
-                nb_el   = el_by_id.get(nb_id)
-                nb_name = el_name_map.get(nb_id, "?")
-                rt      = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                nb_id    = r.get("from_element_id")
+                nb_el    = el_by_id.get(nb_id)
+                nb_name  = el_name_map.get(nb_id, "?")
+                rt       = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
                 fr_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
-                rel_entries.append(("in", rt, nb_id, nb_el, nb_name, fr_etype, f"in_{sel_id}_{nb_id}_{i}"))
+                rel_entries.append(("in", rt, nb_id, nb_el, nb_name, fr_etype, f"in_{sel_id}_{nb_id}_{i}", r))
 
-            for direction, rt, nb_id, nb_el, nb_name, etype_label, ukey in rel_entries:
+            for direction, rt, nb_id, nb_el, nb_name, etype_label, ukey, raw_rel in rel_entries:
                 if direction == "out":
                     badge_html = (
                         "<span style='background:#1a3a5c;color:#4f9ef7;border-radius:4px;"
@@ -240,7 +240,22 @@ def render_sidecar(element: dict, graph: dict):
                     )
                     exp_label = f"**{nb_name}** _{etype_label}_ → {rt} →"
 
-                st.markdown(badge_html, unsafe_allow_html=True)
+                hdr_left, hdr_right = st.columns([0.85, 0.15])
+                with hdr_left:
+                    st.markdown(badge_html, unsafe_allow_html=True)
+                with hdr_right:
+                    # Inline remove button — deletes this specific relationship
+                    _from_id = raw_rel.get("from_element_id")
+                    _to_id   = raw_rel.get("to_element_id")
+                    _rt_id   = raw_rel.get("relationship_type_id")
+                    if st.button("🗑", key=f"rm_{ukey}", help=f"Remove this {rt} link", use_container_width=True):
+                        try:
+                            db.delete_relationship(_from_id, _to_id, _rt_id)
+                            load_graph.clear()
+                            st.rerun()
+                        except Exception as _e:
+                            st.error(f"❌ {_e}")
+
                 with st.expander(exp_label, expanded=False):
                     if nb_el:
                         _render_element_fields_inline(nb_el)
@@ -425,26 +440,49 @@ def render_focus_graph(graph: dict):
             if eid:
                 conn_counts[eid] = conn_counts.get(eid, 0) + 1
 
-    # ── Controls ───────────────────────────────────────────────────────────────
-    ctrl1, ctrl2 = st.columns([4, 1])
-    with ctrl1:
-        focus_search = st.text_input(
-            "focus", placeholder="🔍 Type a name to centre the graph on that node…",
-            key="focus_search", label_visibility="collapsed",
+    all_type_names_g = [e["name"] for e in graph.get("ontology_entities", [])]
+
+    # ── Row 1: Entity type filter + Full graph checkbox ────────────────────────
+    gf_col1, gf_col2 = st.columns([5, 1])
+    with gf_col1:
+        _prior_g = [t for t in st.session_state.get("graph_et_filter", []) if t in all_type_names_g]
+        graph_et_filter: list[str] = st.multiselect(
+            "Filter by type",
+            options=all_type_names_g,
+            default=_prior_g,
+            label_visibility="collapsed",
+            placeholder="Filter by entity type (leave empty = all)…",
+            key=None,
         )
-    with ctrl2:
+        st.session_state["graph_et_filter"] = graph_et_filter
+    with gf_col2:
         show_all = st.checkbox("Full graph", key="focus_all", value=False)
+
+    # ── Row 2: Search box ──────────────────────────────────────────────────────
+    focus_search = st.text_input(
+        "focus", placeholder="🔍 Search element name…",
+        key="focus_search", label_visibility="collapsed",
+    )
+
+    # Apply entity type pre-filter
+    if graph_et_filter:
+        et_id_filter = {e["id"] for e in graph.get("ontology_entities", []) if e["name"] in graph_et_filter}
+        pool = [el for el in elements if el.get("entity_type_id") in et_id_filter]
+    else:
+        pool = elements
 
     # ── Determine visible nodes ────────────────────────────────────────────────
     focus_ids: set[int] = set()
     focus_el_id: int | None = None
 
     if show_all:
-        focus_ids = {el["id"] for el in elements}
+        focus_ids = {el["id"] for el in pool}
     elif focus_search:
-        term    = focus_search.lower()
-        matches = [el for el in elements if term in el["name"].lower()]
-        if matches:
+        term = focus_search.lower()
+        matches = [el for el in pool if term in el["name"].lower()]
+        if not matches:
+            st.caption("No elements match — try a different name.")
+        elif len(matches) == 1:
             focus_el_id = matches[0]["id"]
             focus_ids.add(focus_el_id)
             for r in el_rels:
@@ -453,7 +491,24 @@ def render_focus_graph(graph: dict):
                 elif r.get("to_element_id") == focus_el_id:
                     focus_ids.add(r["from_element_id"])
         else:
-            st.caption("No elements match — try a different name.")
+            # Multiple matches — let the user choose
+            options_map = {
+                f"{el['name']} ({entity_map.get(el.get('entity_type_id'), '?')}) — id:{el['id']}": el["id"]
+                for el in matches
+            }
+            chosen_label = st.selectbox(
+                "Multiple matches — pick one:",
+                options=list(options_map.keys()),
+                key="graph_focus_pick",
+            )
+            if chosen_label:
+                focus_el_id = options_map[chosen_label]
+                focus_ids.add(focus_el_id)
+                for r in el_rels:
+                    if r.get("from_element_id") == focus_el_id:
+                        focus_ids.add(r["to_element_id"])
+                    elif r.get("to_element_id") == focus_el_id:
+                        focus_ids.add(r["from_element_id"])
     elif st.session_state.active_element_id:
         aid = st.session_state.active_element_id
         focus_ids.add(aid)

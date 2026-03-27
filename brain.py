@@ -243,15 +243,30 @@ Emergent Schema and Inference-First principles.
    step 2: CALCULATE  aggregation="AVERAGE"  field="points"
    step 3: ANSWER
 
-7. RELATIONSHIP TYPE CHANGES
-   When the user says "change", "replace", or "update" a relationship between two elements:
-   → FIRST emit delete_relationship (priority 0 — executes before all creates).
-   → THEN emit create_element_relationship with the new type.
+7. RELATIONSHIP REPLACEMENT (CRITICAL — READ CAREFULLY)
+   ANY time the user says a relationship is wrong, should be different, belongs elsewhere,
+   or is correcting a previous statement — you MUST emit delete_relationship FIRST.
+   This applies even when the user does NOT use the words "change", "replace", or "update".
+   Trigger phrases include: "no it should be", "actually", "not X but Y", "belongs to Z not W",
+   "move the link", "correct it", "fix it", "wrong element", "the project is under Y not X".
+
+   RULE: When creating a relationship of a hierarchy type (PART_OF, BELONGS_TO, REPORTS_TO,
+   LOCATED_IN, PART_OF, OWNS, CONTROLS, PARENT_OF, HAS) FROM element A TO element B,
+   ALWAYS check: does A already have a relationship of that same type going to a DIFFERENT
+   element? If yes, delete that old relationship first.
+
    ══ EXAMPLE: "Change the link between Vida Senior and Cristobal from EMPLOYS to MANAGES" ══
    1. { "type": "delete_relationship", "from_element": "Vida Senior",
         "to_element": "Cristobal", "relationship_type": "EMPLOYS" }
    2. { "type": "create_element_relationship", "from_element": "Vida Senior",
         "to_element": "Cristobal", "relationship_type": "MANAGES", "description": "..." }
+
+   ══ EXAMPLE: "The project belongs to the Division, not the Workcenter" ══
+   (Focused element context shows: Project → Workcenter via BELONGS_TO)
+   1. { "type": "delete_relationship", "from_element": "Project",
+        "to_element": "Workcenter", "relationship_type": "BELONGS_TO" }
+   2. { "type": "create_element_relationship", "from_element": "Project",
+        "to_element": "Division", "relationship_type": "BELONGS_TO", "description": "..." }
 
 8. CONVERSATIONAL MEMORY
    Use conversation history to resolve pronouns ("them", "it", "that company").
@@ -1545,10 +1560,36 @@ def _smart_create_relationship(
     rel_type_id: int, rel_type_name: str, description: str,
 ) -> list[str]:
     msgs = []
-    if rel_type_name.lower().replace(" ", "_") in _HIERARCHY_REL_TYPES:
+    is_hierarchy = rel_type_name.lower().replace(" ", "_") in _HIERARCHY_REL_TYPES
+
+    if is_hierarchy:
+        # Remove reverse conflict (same type going the other way)
         conflict = db.delete_relationship(to_id, from_id, rel_type_id)
         if conflict.get("deleted"):
             msgs.append(f"⚠️ Removed conflicting reverse **{rel_type_name}** link.")
+
+        # Single-parent enforcement: if from_id already has SAME rel type to a
+        # DIFFERENT target, delete it so there's only one parent of this type.
+        try:
+            existing = (
+                db.get_client()
+                .table("element_relationships")
+                .select("id,to_element_id")
+                .eq("from_element_id", from_id)
+                .eq("relationship_type_id", rel_type_id)
+                .execute()
+            ).data or []
+            for row in existing:
+                old_to = row.get("to_element_id")
+                if old_to and old_to != to_id:
+                    db.delete_relationship(from_id, old_to, rel_type_id)
+                    msgs.append(
+                        f"↩️ Replaced old **{rel_type_name}** link "
+                        f"(was pointing elsewhere — now updated)."
+                    )
+        except Exception:
+            pass
+
     rel = db.create_element_relationship(from_id, to_id, rel_type_id, description)
     msgs.append("ok" if rel else "❌ Failed to save the relationship.")
     return msgs

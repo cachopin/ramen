@@ -359,6 +359,72 @@ def merge_elements_by_name(name: str, similarity_threshold: float = 0.78) -> dic
     }
 
 
+def merge_elements_by_ids(id_survivor: int, id_to_delete: int) -> dict:
+    """
+    Explicitly merge two specific elements by ID.
+    Survivor keeps its name; duplicate's fields are deep-merged in; relationships retargeted.
+    """
+    survivor = get_element(id_survivor)
+    to_delete = get_element(id_to_delete)
+    if not survivor or not to_delete:
+        return {"merged": False, "reason": "One or both elements not found."}
+
+    merged_fields = _deep_merge_fields(survivor.get("fields") or {}, to_delete.get("fields") or {})
+    new_embedding = embed(_element_embed_text(survivor["name"], merged_fields))
+
+    client = get_client()
+    try:
+        client.table("element_relationships").update({"from_element_id": id_survivor}).eq("from_element_id", id_to_delete).execute()
+        client.table("element_relationships").update({"to_element_id": id_survivor}).eq("to_element_id", id_to_delete).execute()
+    except Exception:
+        pass
+
+    client.table("elements").update({"fields": merged_fields, "embedding": new_embedding}).eq("id", id_survivor).execute()
+    client.table("elements").delete().eq("id", id_to_delete).execute()
+
+    return {
+        "merged": True,
+        "survivor": {**survivor, "fields": merged_fields},
+        "deleted_name": to_delete["name"],
+        "deleted_id": id_to_delete,
+        "total_fields_after_merge": len(merged_fields),
+    }
+
+
+def find_duplicates_in_entity_type(entity_type_id: int, threshold: float = 0.82) -> list[dict]:
+    """
+    Scan all elements of an entity type for likely duplicates using embedding similarity.
+    Returns a list of duplicate pairs: [{"a": el, "b": el, "similarity": float}]
+    Each pair appears only once (de-duplicated).
+    """
+    all_els = list_elements()
+    elements = [e for e in all_els if e.get("entity_type_id") == entity_type_id]
+    if len(elements) < 2:
+        return []
+
+    visited_pairs: set = set()
+    groups: list[dict] = []
+
+    for el in elements:
+        embedding = embed(el["name"])
+        matches = semantic_search_elements_in_entity(embedding, entity_type_id, threshold=threshold, count=8)
+        # Exclude self-match
+        matches = [m for m in matches if m.get("id") != el["id"] and m.get("similarity", 0) >= threshold]
+        for match in matches:
+            pair = tuple(sorted([el["id"], match["id"]]))
+            if pair in visited_pairs:
+                continue
+            visited_pairs.add(pair)
+            groups.append({
+                "a": el,
+                "b": match,
+                "similarity": match.get("similarity", 0.0),
+            })
+
+    groups.sort(key=lambda g: g["similarity"], reverse=True)
+    return groups
+
+
 # ── Element Relationships ──────────────────────────────────────────────────────
 
 def list_element_relationships() -> list[dict]:

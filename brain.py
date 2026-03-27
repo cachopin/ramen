@@ -308,7 +308,51 @@ Within a single response, ALWAYS emit actions in this order:
 { "type": "delete_element", "name": str, "entity_type": str }
 { "type": "delete_relationship", "from_element": str, "to_element": str, "relationship_type": str }
 { "type": "merge_elements", "name": str }
+{ "type": "merge_two_elements", "element_a": str, "element_b": str }
+{ "type": "find_duplicates", "entity_type": str }
 { "type": "link_same_as", "element_a": str, "element_b": str }
+
+━━━ DIRECTIVE 10 — DUPLICATE DETECTION & TARGETED MERGES ━━━━━━━━━━━━━━━━━━━━━━
+
+• When the user asks to "find duplicates", "check for repeated items", "which ones are duplicated", "are there any duplicates", or "show me duplicates":
+  → Emit: { "type": "find_duplicates", "entity_type": "<inferred type from context>" }
+  → The system will scan ALL elements of that type and report pairs with high similarity.
+  → DO NOT emit a query action for this. Use find_duplicates.
+
+• When the user asks to "merge X with Y", "merge X and Y", or "consolidate X into Y" where X and Y are TWO SPECIFICALLY NAMED elements:
+  → Emit: { "type": "merge_two_elements", "element_a": "X", "element_b": "Y" }
+  → The older element (by creation date) becomes the survivor.
+
+• When the user asks to "merge" a single name (e.g. "merge Ilunion Auditori"):
+  → Emit: { "type": "merge_elements", "name": "Ilunion Auditori" }
+  → The system will find all elements with that name and collapse them.
+
+══ EXAMPLE: "Are there any duplicate hotels?" ══
+→ { "type": "find_duplicates", "entity_type": "Hotel" }
+
+══ EXAMPLE: "Merge Ilunion Auditori with Auditori Barcelona" ══
+→ { "type": "merge_two_elements", "element_a": "Ilunion Auditori", "element_b": "Auditori Barcelona" }
+
+━━━ DIRECTIVE 11 — UNCONNECTED ELEMENT QUERIES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+When the user asks for elements that are NOT connected/linked/attached to another element:
+→ Use a query plan with FILTER_UNCONNECTED after FILTER_ELEMENTS.
+
+FILTER_UNCONNECTED schema:
+{ "step": N, "operation": "FILTER_UNCONNECTED",
+  "anchor_element": str,         ← the element they should be connected to (but aren't)
+  "direction": "to"|"from"|"any" ← "to" = result has edge TO anchor, "from" = anchor has edge TO result
+}
+
+══ EXAMPLE: "Which hotels are not connected to Hotels Division?" ══
+step 1: FILTER_ELEMENTS  entity_type="Hotel"  conditions=[]
+step 2: FILTER_UNCONNECTED  anchor_element="Hotels Division"  direction="to"
+step 3: ANSWER  format="Hotels not linked to Hotels Division"
+
+══ EXAMPLE: "Show divisions with no employees" ══
+step 1: FILTER_ELEMENTS  entity_type="Division"  conditions=[]
+step 2: FILTER_UNCONNECTED  anchor_element="<any Person>"  direction="from"
+step 3: ANSWER
 
 ━━━ STRICT RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -326,6 +370,8 @@ _ACTION_PRIORITY = {
     "delete_element": 0,
     "delete_relationship": 0,
     "merge_elements": 0,
+    "merge_two_elements": 0,
+    "find_duplicates": 0,
     "link_same_as": 0,
     "create_entity_type": 1,
     "create_relationship_type": 2,
@@ -804,6 +850,91 @@ def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
     )
 
 
+def handle_find_duplicates(entity_type: str) -> str:
+    """Scan an entity type for likely duplicate elements using embedding similarity."""
+    entity_types = db.list_entity_types()
+    et_obj = None
+    for et in entity_types:
+        if et["name"].lower() == entity_type.lower():
+            et_obj = et
+            break
+    if et_obj is None:
+        for et in entity_types:
+            if entity_type.lower() in et["name"].lower() or et["name"].lower() in entity_type.lower():
+                et_obj = et
+                break
+    if et_obj is None:
+        return f"❌ Could not find entity type **\"{entity_type}\"**. Known types: {[e['name'] for e in entity_types]}"
+
+    print(f"[FIND_DUPLICATES] Scanning {et_obj['name']} (id={et_obj['id']})…", flush=True)
+    pairs = db.find_duplicates_in_entity_type(et_obj["id"], threshold=0.82)
+
+    if not pairs:
+        all_els = [e for e in db.list_elements() if e.get("entity_type_id") == et_obj["id"]]
+        return (
+            f"✅ No duplicates found among the **{len(all_els)} {et_obj['name']}** element(s) "
+            f"(similarity threshold: 82%)."
+        )
+
+    lines = [
+        f"🔍 Found **{len(pairs)} likely duplicate pair(s)** among **{et_obj['name']}** elements:\n"
+    ]
+    for i, g in enumerate(pairs, 1):
+        a, b = g["a"], g["b"]
+        sim_pct = int(g["similarity"] * 100)
+        a_fields = set((a.get("fields") or {}).keys())
+        b_fields = set((b.get("fields") or {}).keys())
+        shared = a_fields & b_fields
+        extra_a = a_fields - b_fields
+        extra_b = b_fields - a_fields
+        field_note = ""
+        if shared:
+            field_note += f" | Shared fields: {', '.join(sorted(shared))}"
+        if extra_a:
+            field_note += f" | Only in A: {', '.join(sorted(extra_a))}"
+        if extra_b:
+            field_note += f" | Only in B: {', '.join(sorted(extra_b))}"
+        lines.append(
+            f"**{i}.** **\"{a['name']}\"** ↔ **\"{b['name']}\"** — {sim_pct}% similar{field_note}\n"
+            f"   → To merge: *\"merge {a['name']} with {b['name']}\"*"
+        )
+
+    lines.append(
+        f"\n💡 To merge a specific pair say: *\"merge [A] with [B]\"*\n"
+        f"To merge all duplicates at once, say: *\"merge all duplicate {et_obj['name']}s\"*"
+    )
+    return "\n".join(lines)
+
+
+def handle_merge_two_elements(element_a_name: str, element_b_name: str) -> str:
+    """Explicitly merge two named elements. Older element (by ID) is the survivor."""
+    ca = _resolve_elements(element_a_name)
+    cb = _resolve_elements(element_b_name)
+    if not ca:
+        return f"❌ Could not find **\"{element_a_name}\"**."
+    if not cb:
+        return f"❌ Could not find **\"{element_b_name}\"**."
+    el_a, el_b = ca[0], cb[0]
+    if el_a["id"] == el_b["id"]:
+        return f"ℹ️ Both names resolve to the same record — nothing to merge."
+
+    # Older element (smaller ID) is survivor
+    survivor_id = min(el_a["id"], el_b["id"])
+    to_delete_id = max(el_a["id"], el_b["id"])
+    survivor_name = el_a["name"] if el_a["id"] == survivor_id else el_b["name"]
+    deleted_name = el_b["name"] if el_a["id"] == survivor_id else el_a["name"]
+
+    result = db.merge_elements_by_ids(survivor_id, to_delete_id)
+    if not result.get("merged"):
+        return f"❌ Merge failed: {result.get('reason', 'Unknown error')}"
+
+    return (
+        f"⚡ **Merged \"{deleted_name}\" into \"{survivor_name}\".**\n"
+        f"Survivor has **{result['total_fields_after_merge']} field(s)**. "
+        f"All relationships have been retargeted to **\"{survivor_name}\"**."
+    )
+
+
 # ── Element reconciliation ─────────────────────────────────────────────────────
 
 def reconcile_element_semantic(name: str, entity_type_id: int) -> dict:
@@ -983,6 +1114,47 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
                     result_set = [e for e in result_set if e.get("entity_type_id") == target_type_id]
 
             print(f"[TRAVERSE] direction={direction} → {len(result_set)} element(s)", flush=True)
+
+        elif op == "FILTER_UNCONNECTED":
+            # Keep only elements in result_set that have NO edge to/from the anchor element.
+            anchor_name = step.get("anchor_element", "")
+            direction = step.get("direction", "any")  # "to" = result→anchor, "from" = anchor→result
+            rel_type_filter = (step.get("relationship_type") or "").lower()
+
+            # Resolve anchor element(s) by name
+            anchor_candidates = _resolve_elements(anchor_name, threshold=0.70) if anchor_name else []
+            if not anchor_candidates:
+                # Can't resolve anchor — log and leave result_set unchanged
+                print(f"[FILTER_UNCONNECTED] Could not resolve anchor '{anchor_name}' — skipping filter", flush=True)
+            else:
+                anchor_ids = {e["id"] for e in anchor_candidates}
+
+                # Resolve optional relationship type filter
+                rt_id_filter: Optional[int] = None
+                if rel_type_filter:
+                    for rt in db.list_relationship_types():
+                        if rt["name"].lower() == rel_type_filter:
+                            rt_id_filter = rt["id"]
+                            break
+
+                connected_ids: set[int] = set()
+                for rel in all_rels:
+                    if rt_id_filter and rel.get("relationship_type_id") != rt_id_filter:
+                        continue
+                    from_id = rel.get("from_element_id")
+                    to_id = rel.get("to_element_id")
+                    for res_el in result_set:
+                        res_id = res_el["id"]
+                        if direction in ("to", "any"):   # result → anchor
+                            if from_id == res_id and to_id in anchor_ids:
+                                connected_ids.add(res_id)
+                        if direction in ("from", "any"):  # anchor → result
+                            if from_id in anchor_ids and to_id == res_id:
+                                connected_ids.add(res_id)
+
+                before = len(result_set)
+                result_set = [e for e in result_set if e["id"] not in connected_ids]
+                print(f"[FILTER_UNCONNECTED] anchor='{anchor_name}' direction={direction} — {before} → {len(result_set)} element(s)", flush=True)
 
         elif op == "CALCULATE":
             calc_agg = step.get("aggregation", "COUNT")
@@ -1195,6 +1367,17 @@ def process_input(
         elif atype == "merge_elements":
             result["mode"] = "merge"
             messages.append(handle_merge_elements(action.get("name", "")))
+
+        elif atype == "merge_two_elements":
+            result["mode"] = "merge"
+            messages.append(handle_merge_two_elements(
+                action.get("element_a", ""),
+                action.get("element_b", ""),
+            ))
+
+        elif atype == "find_duplicates":
+            result["mode"] = "query"
+            messages.append(handle_find_duplicates(action.get("entity_type", "")))
 
         elif atype == "link_same_as":
             result["mode"] = "same_as"

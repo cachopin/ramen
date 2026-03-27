@@ -1620,27 +1620,47 @@ def process_input(
                 if not filt:
                     return True
                 el_fields = el.get("fields") or {}
-                expected_lower = lambda v: str(v).lower()
 
                 def _field_val(fd):
                     return fd.get("value", fd) if isinstance(fd, dict) else fd
 
+                def _compare(actual, expected) -> bool:
+                    """Handle plain values (contains) and operator dicts (gt/lt/eq/…)."""
+                    if isinstance(expected, dict) and "operator" in expected:
+                        op = expected["operator"]
+                        target = expected.get("value")
+                        try:
+                            a, t = float(actual), float(target)
+                            if op == "gt":  return a > t
+                            if op == "gte": return a >= t
+                            if op == "lt":  return a < t
+                            if op == "lte": return a <= t
+                            if op == "eq":  return a == t
+                        except (TypeError, ValueError):
+                            pass
+                        # string fallback
+                        a_s, t_s = str(actual).lower(), str(target).lower()
+                        if op in ("eq", "contains"): return t_s in a_s
+                        return False
+                    # Plain value → substring match
+                    return str(expected).lower() in str(actual).lower()
+
                 for key, expected in filt.items():
                     if key == "entity_type":
                         continue
-                    exp = expected_lower(expected)
                     if key == "name":
-                        if exp not in el.get("name", "").lower():
+                        actual = el.get("name", "")
+                        if not _compare(actual, expected):
                             return False
                     else:
-                        # 1. Try exact field name first (contains match on value)
+                        # 1. Try exact field name
                         if key in el_fields:
-                            fv = expected_lower(_field_val(el_fields[key]))
-                            if exp in fv:
-                                continue  # matched — check next filter
-                        # 2. Fallback: scan ALL fields for any value containing expected
+                            fv = _field_val(el_fields[key])
+                            if _compare(fv, expected):
+                                continue  # this filter passes
+                        # 2. Fallback: scan ALL field values for a match
                         any_match = any(
-                            exp in expected_lower(_field_val(fd))
+                            _compare(_field_val(fd), expected)
                             for fd in el_fields.values()
                         )
                         if not any_match:
@@ -1823,25 +1843,39 @@ def process_input(
                 if not filt:
                     return True
                 el_fields = el.get("fields") or {}
-                expected_lower = lambda v: str(v).lower()
 
                 def _field_val(fd):
                     return fd.get("value", fd) if isinstance(fd, dict) else fd
 
+                def _compare(actual, expected) -> bool:
+                    if isinstance(expected, dict) and "operator" in expected:
+                        op = expected["operator"]
+                        target = expected.get("value")
+                        try:
+                            a, t = float(actual), float(target)
+                            if op == "gt":  return a > t
+                            if op == "gte": return a >= t
+                            if op == "lt":  return a < t
+                            if op == "lte": return a <= t
+                            if op == "eq":  return a == t
+                        except (TypeError, ValueError):
+                            pass
+                        a_s, t_s = str(actual).lower(), str(target).lower()
+                        if op in ("eq", "contains"): return t_s in a_s
+                        return False
+                    return str(expected).lower() in str(actual).lower()
+
                 for key, expected in filt.items():
-                    exp = expected_lower(expected)
                     if key == "name":
-                        if exp not in el.get("name", "").lower():
+                        if not _compare(el.get("name", ""), expected):
                             return False
                     else:
-                        # 1. Try exact field name first (contains match on value)
                         if key in el_fields:
-                            fv = expected_lower(_field_val(el_fields[key]))
-                            if exp in fv:
+                            fv = _field_val(el_fields[key])
+                            if _compare(fv, expected):
                                 continue
-                        # 2. Fallback: scan ALL fields for any value containing expected
                         any_match = any(
-                            exp in expected_lower(_field_val(fd))
+                            _compare(_field_val(fd), expected)
                             for fd in el_fields.values()
                         )
                         if not any_match:

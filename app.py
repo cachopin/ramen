@@ -33,6 +33,21 @@ for _k, _v in _SS_DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
+# ── Graph node-click navigation via query param ─────────────────────────────────
+# pyvis injects ?ramen_node=<id> into the parent URL when a node is clicked.
+# We consume it here, set active_element_id + nav_override, and let the render
+# update the entity-type filter once the graph data is loaded.
+_qp_node = st.query_params.get("ramen_node")
+if _qp_node:
+    try:
+        _nav_el_id = int(_qp_node)
+        st.session_state.active_element_id = _nav_el_id
+        st.session_state.nav_override = True
+        st.session_state["_pending_nav_id"] = _nav_el_id   # filter update deferred
+    except (ValueError, TypeError):
+        pass
+    st.query_params.clear()
+
 # ── Confirmation helpers ────────────────────────────────────────────────────────
 _AFFIRMATIVE = {
     "yes", "si", "sí", "ok", "sure", "go", "proceed", "confirm", "create it",
@@ -582,6 +597,29 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
             html = open(f.name).read()
             _os.unlink(f.name)
 
+        # Inject click-to-navigate: clicking a node sets ?ramen_node=<id> on the
+        # parent (Streamlit) window, which triggers a rerun and navigates to it.
+        _click_js = """
+<script>
+(function waitForNetwork() {
+    if (typeof network === 'undefined') { setTimeout(waitForNetwork, 100); return; }
+    network.on("click", function(params) {
+        if (params.nodes && params.nodes.length > 0) {
+            var nodeId = params.nodes[0];
+            try {
+                window.parent.location.search = '?ramen_node=' + nodeId;
+            } catch(e) {
+                window.location.search = '?ramen_node=' + nodeId;
+            }
+        }
+    });
+    // Subtle cursor hint
+    document.getElementById('mynetwork').style.cursor = 'pointer';
+})();
+</script>
+"""
+        html = html.replace("</body>", _click_js + "</body>")
+
         st.components.v1.html(html, height=450, scrolling=False)
 
         if etype_colors:
@@ -593,7 +631,7 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
 
         st.caption(
             f"**{len(visible_els)}** node(s) · **{len(visible_rels)}** edge(s) "
-            f"· White = selected · tick 'All' to expand"
+            f"· White = selected · click any node to navigate · tick 'All' to expand"
         )
 
     except ImportError:
@@ -1034,6 +1072,25 @@ with chat_col:
 # ── Main panel ──────────────────────────────────────────────────────────────────
 with main_col:
     graph = load_graph()
+
+    # If we just navigated via a graph-node click, ensure the element's entity
+    # type is present in the registry filter so it becomes visible.
+    _pending_nav = st.session_state.get("_pending_nav_id")
+    if "_pending_nav_id" in st.session_state:
+        del st.session_state["_pending_nav_id"]
+    if _pending_nav:
+        _nav_el = next((el for el in graph.get("elements", []) if el["id"] == _pending_nav), None)
+        if _nav_el:
+            _nav_et = next(
+                (e["name"] for e in graph.get("ontology_entities", [])
+                 if e["id"] == _nav_el.get("entity_type_id")),
+                None,
+            )
+            if _nav_et:
+                _cur_ms = list(st.session_state.get("reg_type_ms", []))
+                if _nav_et not in _cur_ms:
+                    _cur_ms.append(_nav_et)
+                    st.session_state["reg_type_ms"] = _cur_ms
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Entity Types", len(graph.get("ontology_entities", [])))

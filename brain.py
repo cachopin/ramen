@@ -1620,19 +1620,30 @@ def process_input(
                 if not filt:
                     return True
                 el_fields = el.get("fields") or {}
+                expected_lower = lambda v: str(v).lower()
+
+                def _field_val(fd):
+                    return fd.get("value", fd) if isinstance(fd, dict) else fd
+
                 for key, expected in filt.items():
                     if key == "entity_type":
                         continue
+                    exp = expected_lower(expected)
                     if key == "name":
-                        if str(expected).lower() not in el.get("name", "").lower():
+                        if exp not in el.get("name", "").lower():
                             return False
                     else:
-                        field_data = el_fields.get(key, {})
-                        field_val = (
-                            field_data.get("value", field_data)
-                            if isinstance(field_data, dict) else field_data
+                        # 1. Try exact field name first (contains match on value)
+                        if key in el_fields:
+                            fv = expected_lower(_field_val(el_fields[key]))
+                            if exp in fv:
+                                continue  # matched — check next filter
+                        # 2. Fallback: scan ALL fields for any value containing expected
+                        any_match = any(
+                            exp in expected_lower(_field_val(fd))
+                            for fd in el_fields.values()
                         )
-                        if str(field_val).lower() != str(expected).lower():
+                        if not any_match:
                             return False
                 return True
 
@@ -1812,17 +1823,28 @@ def process_input(
                 if not filt:
                     return True
                 el_fields = el.get("fields") or {}
+                expected_lower = lambda v: str(v).lower()
+
+                def _field_val(fd):
+                    return fd.get("value", fd) if isinstance(fd, dict) else fd
+
                 for key, expected in filt.items():
+                    exp = expected_lower(expected)
                     if key == "name":
-                        if str(expected).lower() not in el.get("name", "").lower():
+                        if exp not in el.get("name", "").lower():
                             return False
                     else:
-                        field_data = el_fields.get(key, {})
-                        field_val = (
-                            field_data.get("value", field_data)
-                            if isinstance(field_data, dict) else field_data
+                        # 1. Try exact field name first (contains match on value)
+                        if key in el_fields:
+                            fv = expected_lower(_field_val(el_fields[key]))
+                            if exp in fv:
+                                continue
+                        # 2. Fallback: scan ALL fields for any value containing expected
+                        any_match = any(
+                            exp in expected_lower(_field_val(fd))
+                            for fd in el_fields.values()
                         )
-                        if str(field_val).lower() != str(expected).lower():
+                        if not any_match:
                             return False
                 return True
 

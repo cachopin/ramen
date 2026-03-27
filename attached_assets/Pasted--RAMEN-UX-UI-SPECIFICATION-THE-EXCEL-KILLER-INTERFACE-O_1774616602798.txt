@@ -1,0 +1,46 @@
+# RAMEN UX/UI SPECIFICATION: THE "EXCEL-KILLER" INTERFACE
+
+**Objective**
+Transform the Ramen frontend from a technical graph visualizer into a high-velocity "Decision Cockpit" for non-technical business users. The UI must prioritize "Minimum Clicks" and "Emergent Structure," ensuring the user never has to perform manual schema configuration.
+
+---
+
+### 1. The "Smart Registry" (Dynamic Element View)
+Replace the static list with a **context-aware grid** that functions like a spreadsheet but behaves like a database.
+
+* **Ghost Columns**: The table must dynamically render columns based on the `entity_schema` of the selected Entity Type. Only display columns that contain data for the current filtered view to avoid horizontal scroll fatigue.
+* **Inline Agentic Editing**: Every cell is an entry point. Changing a value in a cell must trigger a targeted `update_element` action plan in the background.
+* **The Relational Sidecar**: Upon clicking any row, a side-panel must slide out (Salesforce-style). It must display:
+    * **Outbound (Belongs To)**: A list of nodes this element points to (e.g., Hotel $\rightarrow$ PART_OF $\rightarrow$ Division).
+    * **Inbound (Linked Data)**: A list of all elements pointing to this node (e.g., "5 Employees" who work here).
+    * **Minimum Click Action**: Provide a (+) button in the sidecar to "Quick Link" the current element to another existing node without using the chat.
+
+### 2. The "Reasoning Ledger" (Replacing Raw JSON)
+Eliminate the technical "Raw JSON" view. Replace it with a **Transparency Log** that explains the Agent’s behavior in plain English.
+
+* **Human-Readable Audit**: When the **Stage 2A Planner** generates an action, the UI should display a simplified summary: "I found 3 duplicates and merged them into 'Atrium', preserving 5 relationships".
+* **Action Status**: Use simple icons (⚡ for Mutation, 🔍 for Query, 🤝 for Merge) to show the user exactly what the "Inference-First" engine is doing in real-time.
+
+### 3. "Focus Mode" Navigator (Graph Evolution)
+Solve "Hairball Syndrome" by shifting from a global graph to a **neighborhood-first** view.
+
+* **Empty-State Start**: The graph view should be empty by default. It only populates when a user searches for an element or selects one from the Registry.
+* **Radial Expansion**: Display only the selected node and its 1st-degree neighbors. Double-clicking a neighbor node must "expand" the graph to show that neighbor’s specific relationships.
+* **Visual Highlighting**: Use color-coding strictly for Entity Types and line thickness to represent relationship density (e.g., a Division node with 50 employees appears larger).
+
+### 4. The "Business Health" Dashboard (Ontology View)
+Shift the Ontology view from a list of definitions to a **Data Quality tool**.
+
+* **Density Scores**: For each Entity Type, display a "Completeness Percentage" (e.g., "Hotels: 85% have 'Address', 15% have 'Manager'"). This identifies "Data Debt" for the user to fix via chat.
+* **Merge Suggestions**: Highlight Entity Types with high semantic similarity ($\geq 0.72$) and provide a one-click "Merge Types" button to consolidate the schema.
+
+### 5. Unified Search & Filter
+* **Global Semantic Search**: A single search bar that queries names, field values, and relationship types simultaneously.
+* **Filter-to-Table**: Applying a filter (e.g., "City = Madrid") must instantly update both the **Smart Registry** and the **Graph Focus** view to maintain a "Single Source of Truth."
+
+---
+
+### Technical Requirements for Replit Implementation
+* **State Management**: Use session state to track the "Active Element" for the Sidecar and the "Expansion Level" for the Graph View.
+* **Execution Trigger**: Ensure any UI-driven change (like a merge button or cell edit) sends a formatted JSON Action Plan to the **Stage 2B Execution Engine**.
+* **Threshold Visibility**: Clearly label "Inferred" data vs. "User-Defined" data using subtle styling (e.g., italics for inferred field descriptions).

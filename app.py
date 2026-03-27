@@ -1,36 +1,37 @@
 """
-app.py — Ramen: Agentic Knowledge Graph
-Streamlit UI: chat sidebar + live graph state visualizer (PyVis).
+app.py — RAMEN: Relational Agentic Memory & Emergent Network
+Decision Cockpit — The Excel-Killer Interface
 """
 
 import streamlit as st
 import json
 import pandas as pd
+from datetime import datetime
+import os as _os
 
 import database as db
 import brain
 
 st.set_page_config(
-    page_title="Ramen — Knowledge Graph",
+    page_title="RAMEN — Knowledge Graph",
     page_icon="🍜",
     layout="wide",
 )
 
-# ── Session state ──────────────────────────────────────────────────────────────
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "last_result" not in st.session_state:
-    st.session_state.last_result = None
-if "pending_request" not in st.session_state:
-    # Original user text that is awaiting confirmation
-    st.session_state.pending_request = None
-if "pending_actions" not in st.session_state:
-    # Serialized action list planned for the pending request
-    st.session_state.pending_actions = None
+# ── Session state ───────────────────────────────────────────────────────────────
+_SS_DEFAULTS = {
+    "messages": [],
+    "last_result": None,
+    "pending_request": None,
+    "pending_actions": None,
+    "active_element_id": None,
+    "audit_log": [],
+}
+for _k, _v in _SS_DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
 
-
-# ── Confirmation helpers ───────────────────────────────────────────────────────
-
+# ── Confirmation helpers ────────────────────────────────────────────────────────
 _AFFIRMATIVE = {
     "yes", "si", "sí", "ok", "sure", "go", "proceed", "confirm", "create it",
     "create them", "do it", "yep", "yeah", "adelante", "go ahead", "correct",
@@ -52,25 +53,7 @@ def _is_rejection(text: str) -> bool:
     return t in _NEGATIVE or any(w in t for w in _NEGATIVE)
 
 
-# ── Layout ─────────────────────────────────────────────────────────────────────
-logo_col, title_col = st.columns([0.2, 1], vertical_alignment="center")
-with logo_col:
-    import os as _os
-    _logo_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "artifacts", "ramen-app", "public", "ramen_logo.png")
-    if _os.path.exists(_logo_path):
-        with open(_logo_path, "rb") as _f:
-            st.image(_f.read(), width=100)
-    else:
-        st.markdown("🍜")
-with title_col:
-    st.title("RAMEN: Relational Agentic Memory & Emergent Network")
-    st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")
-
-chat_col, graph_col = st.columns([1, 2], gap="large")
-
-
-# ── Graph loaders ──────────────────────────────────────────────────────────────
-
+# ── Data loader ─────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=5)
 def load_graph() -> dict:
     try:
@@ -85,331 +68,570 @@ def load_graph() -> dict:
         }
 
 
-# ── Ontology tab ───────────────────────────────────────────────────────────────
-
-def render_ontology(graph: dict):
-    entities = graph.get("ontology_entities", [])
-    relationships = graph.get("ontology_relationships", [])
-
-    if not entities:
-        st.info("No entity types yet. Start chatting to define your ontology.")
-        return
-
-    st.subheader("Entity Types")
-    for e in entities:
-        with st.expander(f"📦 {e['name']}"):
-            st.markdown(e.get("description", "_No description_"))
-
-    if relationships:
-        st.subheader("Relationship Types")
-        entity_id_map = {e["id"]: e["name"] for e in entities}
-        rows = [
-            {
-                "Name": r["name"],
-                "From": entity_id_map.get(r.get("from_entity_type_id"), "?"),
-                "To": entity_id_map.get(r.get("to_entity_type_id"), "?"),
-                "Description": r.get("description", ""),
-            }
-            for r in relationships
-        ]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+# ── Audit log ───────────────────────────────────────────────────────────────────
+_MODE_ICON = {
+    "create": "⚡", "update": "⚡", "set": "⚡",
+    "merge": "🤝", "same_as": "🔗",
+    "delete": "🗑", "invert": "🔀",
+    "query": "🔍", "confirm": "🟠",
+    "ontology": "🧠",
+}
+_MODE_LABEL = {
+    "create": "Mutation", "update": "Update", "set": "Bulk Update",
+    "merge": "Merge", "same_as": "Link",
+    "delete": "Delete", "invert": "Invert",
+    "query": "Query", "confirm": "Pending",
+    "ontology": "Ontology",
+}
 
 
-# ── Elements tab ───────────────────────────────────────────────────────────────
-
-def render_elements(graph: dict):
-    elements = graph.get("elements", [])
-    entity_map = {e["id"]: e["name"] for e in graph.get("ontology_entities", [])}
-
-    if not elements:
-        st.info("No elements yet. Tell me about a specific record to add.")
-        return
-
-    grouped: dict[str, list] = {}
-    for el in elements:
-        etype = entity_map.get(el.get("entity_type_id"), "Unknown")
-        grouped.setdefault(etype, []).append(el)
-
-    for etype_name, els in grouped.items():
-        st.subheader(f"🗂 {etype_name}")
-        for el in els:
-            with st.expander(f"📄 {el['name']}"):
-                fields = el.get("fields") or {}
-                if fields:
-                    rows = [
-                        {
-                            "Field": k,
-                            "Type": (v.get("type", "text") if isinstance(v, dict) else "text"),
-                            "Value": str(v.get("value", "") if isinstance(v, dict) else v),
-                            "Description": (
-                                v.get("description", "") if isinstance(v, dict) else ""
-                            ),
-                        }
-                        for k, v in fields.items()
-                    ]
-                    st.dataframe(
-                        pd.DataFrame(rows), use_container_width=True, hide_index=True
-                    )
-                else:
-                    st.write("_No fields recorded._")
+def _append_audit(user_text: str, result: dict):
+    mode = result.get("mode", "create")
+    message = result.get("message", "")
+    summary = message.replace("**", "").replace("*", "").replace("`", "")
+    summary = " ".join(summary.split())[:240]
+    st.session_state.audit_log.insert(0, {
+        "ts": datetime.now().strftime("%H:%M:%S"),
+        "user": user_text[:80],
+        "icon": _MODE_ICON.get(mode, "⚡"),
+        "label": _MODE_LABEL.get(mode, "Action"),
+        "summary": summary,
+        "mode": mode,
+    })
+    st.session_state.audit_log = st.session_state.audit_log[:100]
 
 
-# ── Graph view tab (PyVis) ─────────────────────────────────────────────────────
-
+# ── Graph colours ───────────────────────────────────────────────────────────────
 _GRAPH_COLORS = [
-    "#4f8ef7", "#f7a14f", "#4ff7a1",
-    "#f74f8e", "#a14ff7", "#f7f74f",
-    "#4ff7f7", "#f74f4f", "#b0f74f",
+    "#4f8ef7", "#f7a14f", "#4ff7a1", "#f74f8e",
+    "#a14ff7", "#f7f74f", "#4ff7f7", "#f74f4f", "#b0f74f",
 ]
 
 
-def render_graph_visual(graph: dict):
-    elements = graph.get("elements", [])
+# ══════════════════════════════════════════════════════════════════════════════
+# 1. SMART REGISTRY
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _build_registry_df(elements: list[dict], entity_map: dict) -> pd.DataFrame:
+    all_keys: set[str] = set()
+    for el in elements:
+        all_keys.update((el.get("fields") or {}).keys())
+    rows = []
+    for el in elements:
+        fields = el.get("fields") or {}
+        row: dict = {"__id": el["id"], "Name": el["name"], "Type": entity_map.get(el.get("entity_type_id"), "?")}
+        for k in sorted(all_keys):
+            v = fields.get(k)
+            if v is None:
+                row[k] = ""
+            elif isinstance(v, dict):
+                val = v.get("value", "")
+                row[k] = str(val) if val is not None else ""
+            else:
+                row[k] = str(v)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def render_sidecar(element: dict, graph: dict):
     el_rels = graph.get("element_relationships", [])
-
-    if not elements:
-        st.info("Add some elements and relationships to see the graph visualisation.")
-        return
-
+    all_els = graph.get("elements", [])
     entity_map = {e["id"]: e["name"] for e in graph.get("ontology_entities", [])}
     rel_type_map = {r["id"]: r["name"] for r in graph.get("ontology_relationships", [])}
-    el_name_map = {el["id"]: el["name"] for el in elements}
+    el_name_map = {el["id"]: el["name"] for el in all_els}
 
-    # ── Element search ─────────────────────────────────────────────────────────
-    search_term = st.text_input(
-        "🔍 Search element",
-        placeholder="Type a name to find and highlight an element…",
-        key="graph_search",
+    sel_id = element["id"]
+    etype_name = entity_map.get(element.get("entity_type_id"), "?")
+
+    st.markdown(
+        f"<div style='background:#1a1d2e;border-radius:8px;padding:12px 16px;margin-bottom:8px'>"
+        f"<span style='font-size:1.1rem;font-weight:700'>📄 {element['name']}</span>"
+        f"&nbsp;&nbsp;<span style='color:#888;font-size:0.85rem'>{etype_name} · id:{sel_id}</span>"
+        f"</div>",
+        unsafe_allow_html=True,
     )
 
-    # IDs of all highlighted elements (supports highlighting duplicates simultaneously)
-    highlighted_ids: set[int] = set()
-    selected_el = None  # single element for detail panel
+    sc_fields, sc_out, sc_in, sc_link = st.tabs(["Fields", "↗ Outbound", "↙ Inbound", "＋ Quick Link"])
 
-    if search_term:
-        term_lower = search_term.lower()
-        matched = [el for el in elements if term_lower in el["name"].lower()]
-        if matched:
-            highlighted_ids = {el["id"] for el in matched}
-            if len(matched) == 1:
-                selected_el = matched[0]
-            else:
-                # Build disambiguated labels: include entity type and id for true duplicates
-                def _el_label(el: dict) -> str:
-                    etype = entity_map.get(el.get("entity_type_id"), "?")
-                    return f"{el['name']}  [{etype}, id:{el['id']}]"
-                labels = [_el_label(el) for el in matched]
-                chosen_label = st.selectbox(
-                    f"{len(matched)} matches — select one for details:",
-                    labels,
-                    key="graph_select",
-                )
-                chosen_idx = labels.index(chosen_label)
-                selected_el = matched[chosen_idx]
+    with sc_fields:
+        fields = element.get("fields") or {}
+        if fields:
+            for k, v in fields.items():
+                if isinstance(v, dict):
+                    val = v.get("value", "")
+                    ftype = v.get("type", "text")
+                    fdesc = v.get("description", "")
+                    inferred_style = "color:#aaa;font-style:italic" if fdesc else ""
+                    st.markdown(
+                        f"<div style='margin-bottom:6px'>"
+                        f"<code>{k}</code> <span style='color:#666;font-size:0.8rem'>{ftype}</span>"
+                        f" &nbsp; <b>{val}</b>"
+                        + (f"<br><span style='{inferred_style};font-size:0.78rem'>{fdesc}</span>" if fdesc else "")
+                        + "</div>",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(f"<code>{k}</code>: **{v}**", unsafe_allow_html=True)
         else:
-            st.caption("No elements match that search.")
+            st.info("No fields recorded.")
 
-    # ── Entity type filter checkboxes ──────────────────────────────────────────
-    all_etypes = sorted(set(entity_map.values()))
-    if all_etypes:
-        st.markdown("**Show entity types:**")
-        n_cols = min(len(all_etypes), 5)
-        filter_cols = st.columns(n_cols)
-        active_types: set[str] = set()
-        for i, etype in enumerate(all_etypes):
-            with filter_cols[i % n_cols]:
-                if st.checkbox(etype, value=True, key=f"et_filter_{etype}"):
-                    active_types.add(etype)
-    else:
-        active_types = set()
+    outbound = [r for r in el_rels if r.get("from_element_id") == sel_id]
+    inbound  = [r for r in el_rels if r.get("to_element_id")   == sel_id]
 
-    # ── Apply filters ──────────────────────────────────────────────────────────
-    visible_elements = [
-        el for el in elements
-        if entity_map.get(el.get("entity_type_id"), "?") in active_types
-    ]
-    visible_ids = {el["id"] for el in visible_elements}
-    visible_rels = [
-        r for r in el_rels
-        if r.get("from_element_id") in visible_ids
-        and r.get("to_element_id") in visible_ids
-    ]
+    with sc_out:
+        if outbound:
+            for r in outbound:
+                to_name  = el_name_map.get(r.get("to_element_id"), "?")
+                rt       = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                to_et_id = next((el.get("entity_type_id") for el in all_els if el["id"] == r.get("to_element_id")), None)
+                to_etype = entity_map.get(to_et_id, "")
+                st.markdown(
+                    f"→ **{rt}** → **{to_name}** "
+                    f"<span style='color:#888;font-size:0.8rem'>{to_etype}</span>",
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.info("No outbound relationships.")
 
-    if not visible_elements:
-        st.info("All entity types are hidden — select at least one above.")
+    with sc_in:
+        if inbound:
+            for r in inbound:
+                from_name  = el_name_map.get(r.get("from_element_id"), "?")
+                rt         = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                fr_et_id   = next((el.get("entity_type_id") for el in all_els if el["id"] == r.get("from_element_id")), None)
+                from_etype = entity_map.get(fr_et_id, "")
+                st.markdown(
+                    f"**{from_name}** "
+                    f"<span style='color:#888;font-size:0.8rem'>{from_etype}</span>"
+                    f" → **{rt}** → (this)",
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.info("No inbound relationships.")
+
+    with sc_link:
+        st.markdown("**Quick-link this element to another node**")
+        other_els  = [el for el in all_els if el["id"] != sel_id]
+        rt_options = [rt["name"] for rt in graph.get("ontology_relationships", [])] or ["RELATED_TO"]
+
+        if not other_els:
+            st.info("No other elements to link to yet.")
+        else:
+            ql_col1, ql_col2 = st.columns(2)
+            with ql_col1:
+                target_name = st.selectbox("Link to", [el["name"] for el in other_els], key=f"ql_t_{sel_id}")
+            with ql_col2:
+                rt_name = st.selectbox("via Relationship", rt_options, key=f"ql_r_{sel_id}")
+
+            direction = st.radio("Direction", ["→ (this → target)", "← (target → this)"],
+                                 horizontal=True, key=f"ql_dir_{sel_id}")
+            if st.button("＋ Create Link", key=f"ql_btn_{sel_id}", use_container_width=True):
+                if "→" in direction:
+                    cmd = f'link "{element["name"]}" to "{target_name}" via {rt_name}'
+                else:
+                    cmd = f'link "{target_name}" to "{element["name"]}" via {rt_name}'
+                with st.spinner("Creating link…"):
+                    try:
+                        res = brain.process_input(cmd, chat_history=[])
+                        _append_audit(cmd, res)
+                        st.session_state.last_result = res
+                        load_graph.clear()
+                        st.success(res.get("message", "Done."))
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ {e}")
+
+
+def render_smart_registry(graph: dict):
+    elements   = graph.get("elements", [])
+    entity_types = graph.get("ontology_entities", [])
+    entity_map = {e["id"]: e["name"] for e in entity_types}
+
+    if not elements:
+        st.info("No elements yet. Start chatting to add records to your knowledge graph.")
         return
 
-    # ── Build PyVis graph ──────────────────────────────────────────────────────
-    st.subheader("🕸 Element Relationship Map")
+    # ── Search + filter bar ────────────────────────────────────────────────────
+    srch_col, et_col = st.columns([3, 1])
+    with srch_col:
+        global_search = st.text_input(
+            "search", placeholder="🔍 Search names, fields, values…",
+            key="reg_search", label_visibility="collapsed",
+        )
+    with et_col:
+        et_names    = ["All types"] + [e["name"] for e in entity_types]
+        selected_et = st.selectbox("type", et_names, key="reg_et", label_visibility="collapsed")
+
+    # ── Filtering ──────────────────────────────────────────────────────────────
+    filtered = list(elements)
+    if selected_et != "All types":
+        tgt_id   = next((e["id"] for e in entity_types if e["name"] == selected_et), None)
+        if tgt_id:
+            filtered = [el for el in filtered if el.get("entity_type_id") == tgt_id]
+
+    if global_search:
+        gs = global_search.lower()
+        def _el_matches(el):
+            if gs in el["name"].lower():
+                return True
+            for v in (el.get("fields") or {}).values():
+                sv = str(v.get("value", v) if isinstance(v, dict) else v).lower()
+                if gs in sv:
+                    return True
+            return False
+        filtered = [el for el in filtered if _el_matches(el)]
+
+    st.caption(f"Showing **{len(filtered)}** of **{len(elements)}** elements")
+
+    if not filtered:
+        st.info("No elements match the current search/filter.")
+        return
+
+    # ── Ghost-column DataFrame ─────────────────────────────────────────────────
+    df = _build_registry_df(filtered, entity_map)
+    display_df = df.drop(columns=["__id"])
+
+    # ── Row-selectable table ───────────────────────────────────────────────────
+    selection = st.dataframe(
+        display_df,
+        use_container_width=True,
+        hide_index=True,
+        selection_mode="single-row",
+        on_select="rerun",
+        key="registry_table",
+    )
+
+    selected_rows = []
+    try:
+        selected_rows = selection.selection.rows
+    except Exception:
+        pass
+
+    # ── Relational Sidecar ─────────────────────────────────────────────────────
+    if selected_rows:
+        row_idx = selected_rows[0]
+        sel_id  = int(df.iloc[row_idx]["__id"])
+        sel_el  = next((el for el in elements if el["id"] == sel_id), None)
+        if sel_el:
+            st.session_state.active_element_id = sel_id
+            st.markdown("---")
+            render_sidecar(sel_el, graph)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2. FOCUS MODE NAVIGATOR
+# ══════════════════════════════════════════════════════════════════════════════
+
+def render_focus_graph(graph: dict):
+    elements    = graph.get("elements", [])
+    el_rels     = graph.get("element_relationships", [])
+    entity_map  = {e["id"]: e["name"] for e in graph.get("ontology_entities", [])}
+    rel_type_map = {r["id"]: r["name"] for r in graph.get("ontology_relationships", [])}
+
+    # Connection counts for node sizing
+    conn_counts: dict[int, int] = {}
+    for r in el_rels:
+        for eid in (r.get("from_element_id"), r.get("to_element_id")):
+            if eid:
+                conn_counts[eid] = conn_counts.get(eid, 0) + 1
+
+    # ── Controls ───────────────────────────────────────────────────────────────
+    ctrl1, ctrl2 = st.columns([4, 1])
+    with ctrl1:
+        focus_search = st.text_input(
+            "focus", placeholder="🔍 Type a name to centre the graph on that node…",
+            key="focus_search", label_visibility="collapsed",
+        )
+    with ctrl2:
+        show_all = st.checkbox("Full graph", key="focus_all", value=False)
+
+    # ── Determine visible nodes ────────────────────────────────────────────────
+    focus_ids: set[int] = set()
+    focus_el_id: int | None = None
+
+    if show_all:
+        focus_ids = {el["id"] for el in elements}
+    elif focus_search:
+        term    = focus_search.lower()
+        matches = [el for el in elements if term in el["name"].lower()]
+        if matches:
+            focus_el_id = matches[0]["id"]
+            focus_ids.add(focus_el_id)
+            for r in el_rels:
+                if r.get("from_element_id") == focus_el_id:
+                    focus_ids.add(r["to_element_id"])
+                elif r.get("to_element_id") == focus_el_id:
+                    focus_ids.add(r["from_element_id"])
+        else:
+            st.caption("No elements match — try a different name.")
+    elif st.session_state.active_element_id:
+        aid = st.session_state.active_element_id
+        focus_ids.add(aid)
+        focus_el_id = aid
+        for r in el_rels:
+            if r.get("from_element_id") == aid:
+                focus_ids.add(r["to_element_id"])
+            elif r.get("to_element_id") == aid:
+                focus_ids.add(r["from_element_id"])
+
+    if not focus_ids:
+        st.markdown(
+            "<div style='text-align:center;padding:60px 20px;color:#666'>"
+            "<div style='font-size:3rem'>🕸</div>"
+            "<div style='font-size:1.1rem;margin-top:12px'><b>Focus Mode</b></div>"
+            "<div style='margin-top:8px'>Search for an element above, or select one from the Registry tab.</div>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        if elements:
+            st.caption(f"Graph has **{len(elements)}** elements · **{len(el_rels)}** relationships · Use 'Full graph' to see all.")
+        return
+
+    visible_els  = [el for el in elements if el["id"] in focus_ids]
+    visible_ids  = {el["id"] for el in visible_els}
+    visible_rels = [r for r in el_rels
+                    if r.get("from_element_id") in visible_ids and r.get("to_element_id") in visible_ids]
+
     try:
         from pyvis.network import Network
         import tempfile
-        import os as _os
 
-        net = Network(
-            height="460px",
-            width="100%",
-            directed=True,
-            bgcolor="#0e1117",
-            font_color="white",
-        )
+        net = Network(height="460px", width="100%", directed=True,
+                      bgcolor="#0e1117", font_color="white")
         net.barnes_hut()
 
         etype_colors: dict[str, str] = {}
 
-        for el in visible_elements:
+        for el in visible_els:
             etype = entity_map.get(el.get("entity_type_id"), "?")
             if etype not in etype_colors:
                 etype_colors[etype] = _GRAPH_COLORS[len(etype_colors) % len(_GRAPH_COLORS)]
 
-            is_highlighted = el["id"] in highlighted_ids
-            is_selected = (selected_el is not None and el["id"] == selected_el["id"])
+            c      = conn_counts.get(el["id"], 0)
+            size   = 18 + min(c * 4, 32)
+            is_hub = el["id"] == focus_el_id or el["id"] == st.session_state.active_element_id
 
-            # Hover tooltip: show key fields
-            fields = el.get("fields") or {}
+            fields      = el.get("fields") or {}
             field_lines = "\n".join(
                 f"{k}: {v.get('value', v) if isinstance(v, dict) else v}"
-                for k, v in list(fields.items())[:6]
+                for k, v in list(fields.items())[:5]
             )
-            title = f"Type: {etype}\n{field_lines}" if field_lines else f"Type: {etype}"
-
-            if is_selected:
-                node_color = "#ffffff"
-                node_size = 35
-                border_width = 5
-                font_color = "#111"
-                font_size = 15
-            elif is_highlighted:
-                node_color = "#ffe066"  # yellow highlight for other matches
-                node_size = 28
-                border_width = 3
-                font_color = "#111"
-                font_size = 13
-            else:
-                node_color = etype_colors[etype]
-                node_size = 18
-                border_width = 1
-                font_color = "white"
-                font_size = 12
+            title = f"[{etype}] {el['name']}\n{c} connection(s)\n{field_lines}"
 
             net.add_node(
                 el["id"],
                 label=el["name"],
                 title=title,
-                color=node_color,
-                size=node_size,
-                borderWidth=border_width,
-                font={"color": font_color, "size": font_size},
+                color="#ffffff" if is_hub else etype_colors[etype],
+                size=size + (12 if is_hub else 0),
+                borderWidth=4 if is_hub else 1,
+                font={"color": "#111" if is_hub else "white", "size": 13 if is_hub else 11},
             )
 
         for rel in visible_rels:
-            rel_label = rel_type_map.get(rel.get("relationship_type_id"), "")
-            net.add_edge(
-                rel["from_element_id"],
-                rel["to_element_id"],
-                label=rel_label,
-            )
+            label = rel_type_map.get(rel.get("relationship_type_id"), "")
+            src_c = conn_counts.get(rel.get("from_element_id"), 1)
+            tgt_c = conn_counts.get(rel.get("to_element_id"), 1)
+            width = max(1, min(int((src_c + tgt_c) / 5), 5))
+            net.add_edge(rel["from_element_id"], rel["to_element_id"],
+                         label=label, width=width)
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=".html", mode="w") as f:
             net.save_graph(f.name)
             html = open(f.name).read()
             _os.unlink(f.name)
 
-        # Embed filter state + highlight state into the HTML so Streamlit's iframe
-        # detects the change and re-renders when checkboxes or search changes.
-        filter_fingerprint = ",".join(sorted(active_types)) + "|" + ",".join(str(i) for i in sorted(highlighted_ids))
-        html = html.replace("</body>", f"<!-- ramen:{filter_fingerprint} --></body>")
-
+        fp = ",".join(str(i) for i in sorted(focus_ids))
+        html = html.replace("</body>", f"<!-- ramen-focus:{fp} --></body>")
         st.components.v1.html(html, height=480, scrolling=False)
 
-        # Colour legend
         if etype_colors:
-            legend_parts = [
+            legend = " &nbsp;&nbsp; ".join(
                 f"<span style='color:{c};font-weight:bold'>■</span> {t}"
                 for t, c in etype_colors.items()
-            ]
-            st.markdown("**Legend:** " + " &nbsp;&nbsp; ".join(legend_parts),
-                        unsafe_allow_html=True)
+            )
+            st.markdown(f"**Legend:** {legend}", unsafe_allow_html=True)
+
+        st.caption(
+            f"Showing **{len(visible_els)}** node(s) · **{len(visible_rels)}** edge(s) · "
+            f"Node size = connection count · White node = focus"
+        )
 
     except ImportError:
-        st.json({el["name"]: [] for el in visible_elements})
+        st.json({"visible": [el["name"] for el in visible_els]})
 
-    # ── Selected element detail panel ──────────────────────────────────────────
-    if selected_el:
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3. BUSINESS HEALTH DASHBOARD
+# ══════════════════════════════════════════════════════════════════════════════
+
+def render_health_dashboard(graph: dict):
+    entities  = graph.get("ontology_entities", [])
+    elements  = graph.get("elements", [])
+    rel_types = graph.get("ontology_relationships", [])
+    el_rels   = graph.get("element_relationships", [])
+
+    if not entities:
+        st.info("No entity types yet. Start chatting to build your ontology.")
+        return
+
+    st.subheader("📊 Data Completeness")
+
+    for et in entities:
+        et_els = [el for el in elements if el.get("entity_type_id") == et["id"]]
+        count  = len(et_els)
+
+        # Connection count for this entity type's elements
+        et_ids = {el["id"] for el in et_els}
+        et_conn = sum(
+            1 for r in el_rels
+            if r.get("from_element_id") in et_ids or r.get("to_element_id") in et_ids
+        )
+
+        header = f"**{et['name']}** — {count} element(s) · {et_conn} relationship(s)"
+        with st.expander(header, expanded=(count > 0)):
+            desc = et.get("description", "")
+            if desc:
+                st.markdown(f"> {desc}")
+            else:
+                st.markdown(
+                    "_No semantic description yet. Ask RAMEN: "
+                    f"\"update the {et['name']} entity description based on what you know\"_",
+                    unsafe_allow_html=False,
+                )
+
+            if count == 0:
+                st.info("No elements in this type yet.")
+                continue
+
+            # Field presence scores
+            field_counts: dict[str, int] = {}
+            for el in et_els:
+                for k, v in (el.get("fields") or {}).items():
+                    val = v.get("value", v) if isinstance(v, dict) else v
+                    if val not in (None, "", "null"):
+                        field_counts[k] = field_counts.get(k, 0) + 1
+
+            if field_counts:
+                st.markdown("**Field Density (ghost-column coverage):**")
+                sorted_fields = sorted(field_counts.items(), key=lambda x: -x[1])
+                for fname, present in sorted_fields:
+                    pct = present / count
+                    bar_label = f"`{fname}` — {present}/{count} ({int(pct * 100)}%)"
+                    st.progress(pct, text=bar_label)
+
+                debt = [f"`{k}`" for k, v in sorted_fields if v < count * 0.7]
+                if debt:
+                    st.warning(
+                        f"⚠️ **Data Debt:** {', '.join(debt)} are sparsely populated. "
+                        f"Ask RAMEN to fill missing values."
+                    )
+            else:
+                st.info("Elements exist but no fields have been recorded yet.")
+
+    # ── Relationship type overview ─────────────────────────────────────────────
+    if rel_types:
         st.markdown("---")
-        etype_name = entity_map.get(selected_el.get("entity_type_id"), "?")
-        st.markdown(f"### 📄 {selected_el['name']}")
-        st.caption(f"Entity type: **{etype_name}**")
-
-        detail_left, detail_right = st.columns(2)
-
-        with detail_left:
-            st.markdown("**Fields**")
-            fields = selected_el.get("fields") or {}
-            if fields:
-                rows = [
-                    {
-                        "Field": k,
-                        "Value": str(v.get("value", "") if isinstance(v, dict) else v),
-                        "Type": v.get("type", "text") if isinstance(v, dict) else "text",
-                    }
-                    for k, v in fields.items()
-                ]
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-            else:
-                st.info("No fields recorded for this element.")
-
-        with detail_right:
-            st.markdown("**Relationships**")
-            sel_id = selected_el["id"]
-            rel_rows = []
-            for rel in el_rels:
-                if rel.get("from_element_id") == sel_id:
-                    rel_rows.append({
-                        "Dir": "→",
-                        "Type": rel_type_map.get(rel.get("relationship_type_id"), "?"),
-                        "Element": el_name_map.get(rel.get("to_element_id"), "?"),
-                    })
-                elif rel.get("to_element_id") == sel_id:
-                    rel_rows.append({
-                        "Dir": "←",
-                        "Type": rel_type_map.get(rel.get("relationship_type_id"), "?"),
-                        "Element": el_name_map.get(rel.get("from_element_id"), "?"),
-                    })
-            if rel_rows:
-                st.dataframe(pd.DataFrame(rel_rows), use_container_width=True, hide_index=True)
-            else:
-                st.info("No relationships for this element.")
+        st.subheader("🔗 Relationship Types")
+        et_id_map = {e["id"]: e["name"] for e in entities}
+        rows = [
+            {
+                "Relationship": r["name"],
+                "From": et_id_map.get(r.get("from_entity_type_id"), "?"),
+                "To": et_id_map.get(r.get("to_entity_type_id"), "?"),
+                "Description": r.get("description", ""),
+            }
+            for r in rel_types
+        ]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
-# ── Mode badge ─────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# 4. REASONING LEDGER
+# ══════════════════════════════════════════════════════════════════════════════
+
+def render_ledger():
+    st.subheader("📋 Reasoning Ledger")
+    st.caption("Plain-English log of every action the agent has taken this session.")
+
+    if not st.session_state.audit_log:
+        st.info("No actions yet. Start chatting to build the ledger.")
+        return
+
+    if st.button("🗑 Clear ledger", key="clear_ledger"):
+        st.session_state.audit_log = []
+        st.rerun()
+
+    for i, entry in enumerate(st.session_state.audit_log):
+        ic_col, ts_col, body_col = st.columns([0.06, 0.1, 0.84])
+        with ic_col:
+            st.markdown(f"<div style='font-size:1.4rem;text-align:center'>{entry['icon']}</div>",
+                        unsafe_allow_html=True)
+        with ts_col:
+            st.markdown(
+                f"<div style='color:#888;font-size:0.78rem;padding-top:6px'>{entry['ts']}</div>",
+                unsafe_allow_html=True,
+            )
+        with body_col:
+            st.markdown(
+                f"**{entry['label']}** &nbsp;<span style='color:#888;font-size:0.85rem'>_{entry['user'][:70]}_</span>",
+                unsafe_allow_html=True,
+            )
+            st.markdown(entry["summary"])
+
+        if i < len(st.session_state.audit_log) - 1:
+            st.divider()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MODE BADGE
+# ══════════════════════════════════════════════════════════════════════════════
 
 def _mode_badge(mode: str) -> str:
-    badges = {
-        "create":  "🟢 INSERT",
-        "update":  "🔵 UPDATE",
-        "merge":   "⚡ MERGE (Highlander)",
-        "same_as": "🔗 SAME_AS LINKED",
+    return {
+        "create":  "⚡ INSERT",
+        "update":  "⚡ UPDATE",
+        "set":     "⚡ BULK UPDATE",
+        "merge":   "🤝 MERGE",
+        "same_as": "🔗 SAME_AS",
         "delete":  "🗑 DELETE",
-        "invert":  "🔀 RELATIONSHIP INVERTED",
-        "query":   "🟡 QUERY",
-        "confirm": "🟠 AWAITING CONFIRMATION",
-    }
-    return badges.get(mode, "")
+        "invert":  "🔀 INVERT",
+        "query":   "🔍 QUERY",
+        "confirm": "🟠 CONFIRM",
+        "ontology": "🧠 ONTOLOGY",
+    }.get(mode, "")
 
 
-# ── Chat column ────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+# LAYOUT
+# ══════════════════════════════════════════════════════════════════════════════
 
+logo_col, title_col = st.columns([0.2, 1], vertical_alignment="center")
+with logo_col:
+    _logo_path = _os.path.join(
+        _os.path.dirname(_os.path.abspath(__file__)),
+        "artifacts", "ramen-app", "public", "ramen_logo.png",
+    )
+    if _os.path.exists(_logo_path):
+        with open(_logo_path, "rb") as _f:
+            st.image(_f.read(), width=100)
+    else:
+        st.markdown("🍜")
+with title_col:
+    st.title("RAMEN: Relational Agentic Memory & Emergent Network")
+    st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")
+
+chat_col, main_col = st.columns([1, 2], gap="large")
+
+# ── Chat ────────────────────────────────────────────────────────────────────────
 with chat_col:
     st.header("💬 Chat")
 
     if st.session_state.last_result:
-        mode = st.session_state.last_result.get("mode", "")
-        badge = _mode_badge(mode)
+        badge = _mode_badge(st.session_state.last_result.get("mode", ""))
         if badge:
             st.caption(f"Last operation: {badge}")
 
-    # Show confirmation banner when awaiting a reply
     if st.session_state.pending_request:
         st.warning(
             "⏳ **Awaiting your confirmation** — reply **yes** to proceed or **no** to cancel.",
@@ -422,9 +644,7 @@ with chat_col:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
 
-    user_input = st.chat_input(
-        "Describe an entity, record, relationship, or ask a question…"
-    )
+    user_input = st.chat_input("Describe an entity, record, relationship, or ask a question…")
 
     if user_input:
         st.session_state.messages.append({"role": "user", "content": user_input})
@@ -433,10 +653,8 @@ with chat_col:
             try:
                 history = st.session_state.messages[:-1]
 
-                # ── Confirmation / rejection of pending request ────────────────
                 if st.session_state.pending_request and st.session_state.pending_actions:
                     if _is_confirmation(user_input):
-                        # Execute the stored pending plan
                         result = brain.process_input(
                             st.session_state.pending_request,
                             chat_history=history,
@@ -445,7 +663,6 @@ with chat_col:
                         )
                         st.session_state.pending_request = None
                         st.session_state.pending_actions = None
-
                     elif _is_rejection(user_input):
                         result = {
                             "mode": "create",
@@ -455,23 +672,19 @@ with chat_col:
                         }
                         st.session_state.pending_request = None
                         st.session_state.pending_actions = None
-
                     else:
-                        # User sent a completely new message — clear pending and process fresh
                         st.session_state.pending_request = None
                         st.session_state.pending_actions = None
                         result = brain.process_input(user_input, chat_history=history)
-
                 else:
-                    # Normal path
                     result = brain.process_input(user_input, chat_history=history)
 
-                # ── Store pending state if confirmation needed ──────────────────
                 if result.get("pending_confirmation"):
                     st.session_state.pending_request = user_input
                     st.session_state.pending_actions = result.get("planned_actions")
 
                 st.session_state.last_result = result
+                _append_audit(user_input, result)
                 reply = result.get("message", "Done.")
 
             except Exception as e:
@@ -490,29 +703,28 @@ with chat_col:
         st.rerun()
 
 
-# ── Graph column ───────────────────────────────────────────────────────────────
-
-with graph_col:
+# ── Main panel ──────────────────────────────────────────────────────────────────
+with main_col:
     graph = load_graph()
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Entity Types", len(graph.get("ontology_entities", [])))
-    m2.metric("Rel Types", len(graph.get("ontology_relationships", [])))
-    m3.metric("Elements", len(graph.get("elements", [])))
-    m4.metric("Relationships", len(graph.get("element_relationships", [])))
+    m2.metric("Rel Types",    len(graph.get("ontology_relationships", [])))
+    m3.metric("Elements",     len(graph.get("elements", [])))
+    m4.metric("Relationships",len(graph.get("element_relationships", [])))
 
-    tab_ontology, tab_elements, tab_visual, tab_raw = st.tabs(
-        ["🏗 Ontology", "📄 Elements", "🕸 Graph View", "🔍 Raw JSON"]
+    tab_registry, tab_graph, tab_ontology, tab_ledger = st.tabs(
+        ["🗂 Registry", "🕸 Graph", "🏗 Ontology", "📋 Ledger"]
     )
 
+    with tab_registry:
+        render_smart_registry(graph)
+
+    with tab_graph:
+        render_focus_graph(graph)
+
     with tab_ontology:
-        render_ontology(graph)
+        render_health_dashboard(graph)
 
-    with tab_elements:
-        render_elements(graph)
-
-    with tab_visual:
-        render_graph_visual(graph)
-
-    with tab_raw:
-        st.json(graph)
+    with tab_ledger:
+        render_ledger()

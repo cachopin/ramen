@@ -416,10 +416,14 @@ def merge_elements_by_ids(id_survivor: int, id_to_delete: int) -> dict:
 
 def find_duplicates_in_entity_type(entity_type_id: int, threshold: float = 0.82) -> list[dict]:
     """
-    Scan all elements of an entity type for likely duplicates using embedding similarity.
+    Scan all elements of an entity type for likely duplicates.
+    Phase 1: Exact name match (case-insensitive) — always catches same-name clones.
+    Phase 2: Embedding similarity scan for near-matches above threshold.
     Returns a list of duplicate pairs: [{"a": el, "b": el, "similarity": float}]
     Each pair appears only once (de-duplicated).
     """
+    from collections import defaultdict
+
     all_els = list_elements()
     elements = [e for e in all_els if e.get("entity_type_id") == entity_type_id]
     if len(elements) < 2:
@@ -428,10 +432,24 @@ def find_duplicates_in_entity_type(entity_type_id: int, threshold: float = 0.82)
     visited_pairs: set = set()
     groups: list[dict] = []
 
+    # ── Phase 1: Exact name duplicates (100% similarity) ──────────────────────
+    name_groups: dict = defaultdict(list)
+    for el in elements:
+        key = el["name"].strip().lower()
+        name_groups[key].append(el)
+
+    for name_key, group in name_groups.items():
+        for i, el_a in enumerate(group):
+            for el_b in group[i + 1:]:
+                pair = tuple(sorted([el_a["id"], el_b["id"]]))
+                if pair not in visited_pairs:
+                    visited_pairs.add(pair)
+                    groups.append({"a": el_a, "b": el_b, "similarity": 1.0})
+
+    # ── Phase 2: Embedding similarity (near-match names) ─────────────────────
     for el in elements:
         embedding = embed(el["name"])
-        matches = semantic_search_elements_in_entity(embedding, entity_type_id, threshold=threshold, count=8)
-        # Exclude self-match
+        matches = semantic_search_elements_in_entity(embedding, entity_type_id, threshold=threshold, count=10)
         matches = [m for m in matches if m.get("id") != el["id"] and m.get("similarity", 0) >= threshold]
         for match in matches:
             pair = tuple(sorted([el["id"], match["id"]]))

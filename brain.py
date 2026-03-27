@@ -347,7 +347,8 @@ Within a single response, ALWAYS emit actions in this order:
 ━━━ DIRECTIVE 11 — UNCONNECTED ELEMENT QUERIES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 TRIGGER PHRASES: "not part of", "not connected to", "not linked to", "not attached to",
-"not in", "without a connection", "missing a link", "no relationship to", "not associated".
+"not in", "without a connection", "missing a link", "no relationship to", "not associated",
+"unconnected", "disconnected", "orphan", "standalone", "isolated", "no link to".
 
 When the user asks for elements that are NOT connected/linked/attached to another element:
 → ALWAYS emit a query action with FILTER_UNCONNECTED in the plan.
@@ -1982,7 +1983,8 @@ def process_input(
             "which", "what", "who", "how", "where", "when", "list", "show me",
             "find", "are there", "tell me", "count", "?", "give me", "do we",
             "is there", "not connected", "not linked", "not attached", "not part",
-            "without", "missing", "no connection",
+            "without", "missing", "no connection", "unconnected", "disconnected",
+            "orphan", "standalone", "isolated",
         ]
         is_question = any(sig in user_text.lower() for sig in _question_signals)
         if is_question:

@@ -25,6 +25,7 @@ _SS_DEFAULTS = {
     "pending_request": None,
     "pending_actions": None,
     "active_element_id": None,
+    "nav_override": False,      # True when Navigate button was just clicked
     "audit_log": [],
     "reg_selected_types": [],   # list of entity type names currently checked
 }
@@ -205,7 +206,7 @@ def render_sidecar(element: dict, graph: dict):
 
     with sc_out:
         if outbound:
-            for r in outbound:
+            for i, r in enumerate(outbound):
                 nb_id    = r.get("to_element_id")
                 nb_el    = el_by_id.get(nb_id)
                 nb_name  = el_name_map.get(nb_id, "?")
@@ -217,10 +218,11 @@ def render_sidecar(element: dict, graph: dict):
                         _render_element_fields_inline(nb_el)
                         if st.button(
                             f"Navigate to {nb_name} →",
-                            key=f"nav_out_{sel_id}_{nb_id}",
+                            key=f"nav_out_{sel_id}_{nb_id}_{i}",
                             use_container_width=True,
                         ):
                             st.session_state.active_element_id = nb_id
+                            st.session_state.nav_override = True
                             st.rerun()
                     else:
                         st.caption("Element not found.")
@@ -229,7 +231,7 @@ def render_sidecar(element: dict, graph: dict):
 
     with sc_in:
         if inbound:
-            for r in inbound:
+            for i, r in enumerate(inbound):
                 nb_id      = r.get("from_element_id")
                 nb_el      = el_by_id.get(nb_id)
                 nb_name    = el_name_map.get(nb_id, "?")
@@ -241,10 +243,11 @@ def render_sidecar(element: dict, graph: dict):
                         _render_element_fields_inline(nb_el)
                         if st.button(
                             f"Navigate to {nb_name} →",
-                            key=f"nav_in_{sel_id}_{nb_id}",
+                            key=f"nav_in_{sel_id}_{nb_id}_{i}",
                             use_container_width=True,
                         ):
                             st.session_state.active_element_id = nb_id
+                            st.session_state.nav_override = True
                             st.rerun()
                     else:
                         st.caption("Element not found.")
@@ -378,9 +381,15 @@ def render_smart_registry(graph: dict):
         pass
 
     # ── Relational Sidecar ─────────────────────────────────────────────────────
-    # Priority: row selected in table → navigation via sidecar button
+    # Priority:
+    #   1. nav_override (Navigate button just clicked) — beats stale table selection
+    #   2. row selected in table
+    #   3. previously active element
     sidecar_id: int | None = None
-    if selected_rows:
+    if st.session_state.get("nav_override"):
+        sidecar_id = st.session_state.active_element_id
+        st.session_state.nav_override = False          # consume the flag
+    elif selected_rows:
         row_idx    = selected_rows[0]
         sidecar_id = int(df.iloc[row_idx]["__id"])
         st.session_state.active_element_id = sidecar_id
@@ -388,7 +397,7 @@ def render_smart_registry(graph: dict):
         sidecar_id = st.session_state.active_element_id
 
     if sidecar_id:
-        # Look up in ALL elements (might be a different entity type than current filter)
+        # Look up in ALL elements (may be outside the current type filter)
         sel_el = next((el for el in elements if el["id"] == sidecar_id), None)
         if sel_el:
             st.markdown("---")

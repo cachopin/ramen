@@ -329,6 +329,16 @@ def render_smart_registry(graph: dict):
 
     all_type_names = [e["name"] for e in entity_types]
 
+    # ── Apply any staged type addition from a graph-click navigation ──────────
+    # (render_inline_graph can't write reg_type_ms after the widget is up, so it
+    #  stages the new type here where we're still BEFORE the widget render)
+    _pending_type = st.session_state.pop("_pending_type_add", None)
+    if _pending_type and _pending_type in all_type_names:
+        _cur = list(st.session_state.get("reg_type_ms", []))
+        if _pending_type not in _cur:
+            _cur.append(_pending_type)
+            st.session_state["reg_type_ms"] = _cur  # safe — widget not yet rendered
+
     # ── Entity type multi-select with All button ──────────────────────────────
     rc1, rc2 = st.columns([5, 1])
     with rc1:
@@ -567,7 +577,7 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
         c       = conn_counts.get(el["id"], 0)
         size    = 20 + min(c * 3, 25)
         color   = "#ffffff" if is_hub else etype_color_map[etype]
-        fcolor  = "#111111" if is_hub else "#ffffff"
+        fcolor  = "#111111"  # dark text on all nodes — readable on bright etype colors + white hub
 
         fields = el.get("fields") or {}
         tooltip = f"[{etype}] {el['name']} | {c} connection(s)"
@@ -624,10 +634,9 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
             if clicked_el:
                 et_name = entity_map.get(clicked_el.get("entity_type_id"))
                 if et_name:
-                    cur_ms = list(st.session_state.get("reg_type_ms", []))
-                    if et_name not in cur_ms:
-                        cur_ms.append(et_name)
-                        st.session_state["reg_type_ms"] = cur_ms
+                    # Can't write reg_type_ms here — the widget with that key is
+                    # already rendered. Stage the type addition for the next run.
+                    st.session_state["_pending_type_add"] = et_name
             st.session_state.active_element_id = clicked_id
             st.session_state.nav_override = True
             st.rerun()

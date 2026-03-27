@@ -26,13 +26,18 @@ This means:
 
 **Components:**
 1. **Chat Interface** — User types natural language requests or questions
-2. **Graph Visualization (PyVis)** — Interactive network diagram showing:
+2. **Graph Visualization (streamlit-agraph)** — Interactive network diagram showing:
    - Nodes = elements (hotels, people, divisions, etc.)
    - Edges = relationships (PART_OF, EMPLOYS, LOCATED_IN, etc.)
    - Color-coded by entity type
-   - Search highlighting (including duplicate element visibility)
-3. **Ontology Browser** — Displays entity types, relationship types, fields, and schema
+   - Click any node to navigate (updates table + type filter + sidecar)
+   - Focus mode shows all neighbors cross-type (ignores type filter)
+   - Entity type multiselect to filter visible nodes
+3. **Ontology Browser** — Displays entity types with data completeness metrics, field density, relationship overview
+   - Entity type filter (All/Clear buttons)
+   - Expandable sections per type with field coverage statistics
 4. **Element Editor** — View/edit element details including fields and relationships
+5. **Registry Table** — Searchable, sortable element list with graph navigation
 
 **Request Flow Inbound:**
 - User text → Sent to Planning/Execution engine (Layer 2)
@@ -52,7 +57,13 @@ This is where user intent becomes graph mutations and query results.
 - User's natural language request
 - **Semantic Context:** Top 1-3 entity types + 60 semantically relevant element names (using embedding search)
 - **Conversation History:** Last 10 chat turns for pronoun/context resolution
-- **System Prompt:** 370+ lines of directives teaching GPT-4o the action vocabulary
+- **System Prompt:** 400+ lines of directives teaching GPT-4o the action vocabulary and semantic modeling rules
+
+**Planner Directives (Critical Rules):**
+1. **No multi-value field hacks** — Forbidden patterns: `additional_year`, `year_2`, `secondary_provider`, etc.
+2. **Model multiple values as relationships** — If an element has multiple values for a field (e.g., a Project belongs to 2026 AND 2027), create separate relationship edges to existing entity instances instead
+3. **Prioritize relationships over fields** — "Project is in 2025 and 2026" = 2 PART_OF edges to Calendar entities, not a multi-value field
+4. **Action priority order:** corrections/deletes/merge → entity types → relationship types → create/update → schema registration → relationships → queries
 
 **What it generates:**
 A JSON action plan, for example:
@@ -61,7 +72,8 @@ A JSON action plan, for example:
   { "type": "create_entity_type", "name": "Hotel" },
   { "type": "create_element", "name": "Grand Lisboa", "entity_type": "Hotel", 
     "fields": {"city": {"value": "Lisbon", "type": "text"}, "stars": {"value": 5, "type": "number"}} },
-  { "type": "create_element_relationship", "from_element": "Grand Lisboa", "to_element": "Hotels Division", "relationship_type": "PART_OF" }
+  { "type": "create_element_relationship", "from_element": "Grand Lisboa", "to_element": "Hotels Division", "relationship_type": "PART_OF" },
+  { "type": "create_element_relationship", "from_element": "Grand Lisboa", "to_element": "2026", "relationship_type": "ACTIVE_IN" }
 ]
 ```
 
@@ -235,9 +247,11 @@ If planner fails (generates no actions) BUT user input looks like a question (co
 - `match_elements_within_entity(query_embedding, entity_type_id, threshold, count)` — Find similar elements within a type
 - `match_elements_global(query_embedding, threshold, count)` — Find similar elements anywhere
 
-**Idempotency Safeguards:**
-- Relationship creation checks if exact edge (from_id, to_id, rel_type_id) exists before inserting
-- Prevents accidental duplicate edges from any code path
+**Relationship Semantics:**
+- **Multiple edges of same type to different targets = valid** — A Project can have multiple PART_OF relationships to different divisions or years
+- **Only blocks:** Exact duplicate edges `(from_id, to_id, rel_type_id)` + reverse conflicts on hierarchy types
+- **No single-parent enforcement** — Elements can have 2, 3, or 10 outgoing edges of the same type to different targets
+- **Idempotency at DB level:** Relationship creation checks if exact edge exists before inserting; prevents accidental duplicates from any code path
 
 ---
 
@@ -315,12 +329,43 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
 | **Semantic matching** | Embed names/text, compare with pgvector | Smart reuse of similar types/elements |
 | **Duplicate detection** | Cross-search elements within entity type at 0.82 similarity | Identify true duplicates with field overlap |
 | **Safe merging** | Deep merge fields, retarget edges, delete duplicate | Consolidate duplicates without data loss |
+| **Multi-target relationships** | Allow multiple edges of same type to different targets | A Project can PART_OF both 2026 and 2027 |
 | **Contextual search** | Embed user query, find relevant types/elements | Feed planner with on-topic context |
 | **Structured queries** | Plan-based execution (FILTER → TRAVERSE → CALCULATE → ANSWER) | Deterministic, traceable query resolution |
 | **LLM fallback** | If no actions generated but input is a question, route to LLM with full graph | Handle unusual phrasings gracefully |
 | **Relationship deduplication** | Check for existing edge before create | Prevent accidental duplicate edges |
 | **Pronoun resolution** | Keep last 10 chat turns for context | "Connect them" resolves to previous results |
-| **Graph visualization** | Real-time PyVis rendering with filter state | See structure, search, highlight duplicates |
+| **Native graph navigation** | streamlit-agraph click returns node ID directly to Python; updates table + type filter + sidecar | Click any node to navigate without iframe hacks |
+| **Cross-type neighbor visibility** | Focus mode shows all neighbors regardless of type filter | Selected element always shows full context |
+| **Ontology filtering** | Entity type multiselect in Ontology tab with All/Clear | Quickly navigate large ontologies |
+| **Graph visualization** | Real-time streamlit-agraph with click navigation, focus mode, type filter | See structure, explore interactively, no lag |
+
+---
+
+## UI Navigation & State Management
+
+**Graph-Click Navigation:**
+- streamlit-agraph returns clicked node ID directly (no iframe sandbox hacks)
+- Python captures click → auto-finds element's entity type → adds type to filter if needed → updates sidecar + table + graph
+
+**Table Selection Fix:**
+- When graph navigation occurs (`nav_override` flag), table widget uses unique key (`registry_table_nav_<id>`)
+- Streamlit renders fresh table with no stale selection memory
+- Row index no longer points to wrong element after filter changes
+- On manual row selection, reverts to stable key for normal behavior
+
+**Graph Focus Mode:**
+- When element is selected (table click, graph click, or previous session), graph shows:
+  - Center element (always visible)
+  - All directly-connected neighbors (cross-entity-type)
+  - Even if neighbors aren't in current type filter
+- "All" checkbox shows only filtered-type pool (respects type multiselect)
+
+**Ontology Exploration:**
+- Entity type multiselect with All/Clear buttons in Ontology tab
+- Filters expanders to selected types only
+- Relationship type table always visible (not filtered)
+- Field density metrics per type (for data quality assessment)
 
 ---
 
@@ -331,8 +376,10 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
 | Semantic similarity border cases | Confirmation required if similarity 0.50–0.72 and ≥2 types exist | User explicitly approves new types |
 | Accidental overwrites | Non-destructive merge (add fields, never erase) | All data is additive |
 | Duplicate relationships | DB-level idempotency (check before insert) | Silent de-duplication at DB layer |
+| Multi-value field hacks | Planner directive 4b forbids `additional_year`, `year_2`, etc. | Force relationships instead |
 | Unconnected duplicates | Duplicate-aware element selection (prefer unconnected copy) | "Connect" action targets the right element |
 | Lost relationships on merge | Retarget edges before deleting duplicate | No orphaned edges |
+| Stale table selection | Unique key per navigation destination | Fresh table, correct row highlighted |
 | Unrecognized questions | Question signal detection + LLM fallback | Even unusual questions get answered |
 
 ---
@@ -379,9 +426,12 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
 - Duplicate detection via embedding similarity
 - Smart merging without data loss
 - Retargeting edges on merge
-- Relationship deduplication
+- Relationship deduplication (no duplicate edges, but allows multi-target)
+- Multi-value scenarios: converts to multiple relationship edges (not field arrays)
 - Contextual search for relevant types/elements
 - Pronoun resolution across chat turns
+- Graph navigation: click any node to navigate, auto-updates filter + table + sidecar
+- Cross-type neighbor visibility in focus mode
 
 ### System Won't Do (By Design):
 
@@ -401,8 +451,11 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
 4. **Conversation-Aware** — History context for pronoun resolution and continuation
 5. **Duplicate-Smart** — Detects duplicates, merges safely, connects the right copy
 6. **Graceful Degradation** — Falls back to LLM Q&A if structured query fails
-7. **Visual Feedback** — Real-time graph with search, filter, and highlighting
-8. **No Silent Failures** — Every request gets an answer, even if unusual
+7. **Native Graph Navigation** — Click nodes directly (no iframe hacks), auto-filters, updates in real-time
+8. **Relationship-First Modeling** — Multi-target relationships (Project PART_OF 2026 AND 2027) properly expressed as edges, not field hacks
+9. **Cross-Type Visibility** — When you focus on an element, you always see its full neighborhood regardless of type filter
+10. **Visual Feedback** — Real-time streamlit-agraph with click navigation, focus mode, type filter
+11. **No Silent Failures** — Every request gets an answer, even if unusual
 
 ---
 
@@ -411,9 +464,10 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
 - Query complexity capped by structured plan (5–6 steps max)
 - Semantic threshold tuning required for domain-specific similarity (0.72 for types, 0.85 for update mode, 0.82 for duplicates)
 - Embedding quality depends on OpenAI embeddings and context provided to planner
-- Relationship retargeting assumes PART_OF-like hierarchies (handles properly; ownership/many-to-many also supported)
+- Relationship retargeting on merge assumes clean edge topology (handles all standard patterns; cyclic graphs handled gracefully)
 - No support for temporal versioning (single "current" state)
 - Graph traversal is BFS, not DFS (breadth-first only)
+- Graph visualization limited to ~200 nodes in "All" mode before UI slowdown (focus mode scales better)
 
 ---
 

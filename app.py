@@ -53,8 +53,12 @@ def _is_rejection(text: str) -> bool:
 
 
 # ── Layout ─────────────────────────────────────────────────────────────────────
-st.title("🍜 Ramen — Knowledge State Machine")
-st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")
+logo_col, title_col = st.columns([0.2, 1], vertical_alignment="center")
+with logo_col:
+    st.image("artifacts/ramen-app/public/ramen_logo.png", width=100)
+with title_col:
+    st.title("Ramen — Knowledge State Machine")
+    st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")
 
 chat_col, graph_col = st.columns([1, 2], gap="large")
 

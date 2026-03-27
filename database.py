@@ -72,6 +72,22 @@ def create_entity_type(name: str, description: str) -> dict:
     return res.data[0] if res.data else {}
 
 
+def update_entity_type_description(entity_type_id: int, new_description: str) -> bool:
+    """Overwrite the description of an existing entity type and refresh its embedding."""
+    client = get_client()
+    try:
+        row = client.table("ontology_entities").select("name").eq("id", entity_type_id).execute()
+        name = (row.data or [{}])[0].get("name", "")
+        new_embedding = embed(_entity_embed_text(name, new_description))
+        client.table("ontology_entities").update(
+            {"description": new_description, "embedding": new_embedding}
+        ).eq("id", entity_type_id).execute()
+        return True
+    except Exception as e:
+        print(f"[DB] update_entity_type_description error: {e}", flush=True)
+        return False
+
+
 def get_entity_type(entity_id: int) -> Optional[dict]:
     client = get_client()
     res = (

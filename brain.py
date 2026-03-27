@@ -323,6 +323,8 @@ Within a single response, ALWAYS emit actions in this order:
   "relationship_type": str,
   "description": str }
 
+{ "type": "update_entity_type_description", "entity_type": str }
+
 ━━━ DIRECTIVE 10 — DUPLICATE DETECTION & TARGETED MERGES ━━━━━━━━━━━━━━━━━━━━━━
 
 • When the user asks to "find duplicates", "check for repeated items", "which ones are duplicated", "are there any duplicates", or "show me duplicates":
@@ -412,6 +414,41 @@ Rules:
     "filters": {},
     "update_fields": {"certified": {"value": true, "type": "boolean", "description": "Whether the hotel is certified."}} }
 
+━━━ DIRECTIVE 13 — ENTITY-LEVEL ONTOLOGY EXPANSION ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+TRIGGER PHRASES: "update the description of", "expand the entity", "update the ontology for",
+"enrich the entity", "what do we know about the entity", "update entity knowledge",
+"reflect what we know about", "summarise the entity", "update entity description",
+"based on its elements", "based on the knowledge", "check what you know about the entity".
+
+When the user asks RAMEN to update or enrich the *entity type* description (not individual elements):
+→ Emit ONLY: { "type": "update_entity_type_description", "entity_type": "<inferred type>" }
+→ DO NOT create or update any elements. The system reads all existing elements and their
+  relationships, then calls the LLM to synthesise a richer semantic description for the type.
+
+══ EXAMPLE: "for certificate entities, check on what you know and update the description" ══
+→ { "type": "update_entity_type_description", "entity_type": "Certificate" }
+
+══ EXAMPLE: "update the ontology for Hotel based on what you know" ══
+→ { "type": "update_entity_type_description", "entity_type": "Hotel" }
+
+━━━ DIRECTIVE 14 — ELEMENT SUBTYPE PHILOSOPHY ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+CORE RULE — One entity type, many variants: when elements clearly belong to the same category
+(e.g. certificates, contracts, events) but differ by standard/format/level, use a FIELD
+(typically `type`, `standard`, `category`, or `level`) to distinguish them inside the SAME
+entity type. Do NOT create a separate entity type for each variant.
+
+EXCEPTION: only create a dedicated entity type for a subtype when the user explicitly requests it
+(e.g. "create a Certificate Type entity and link individual certificates to it").
+
+Correct:
+  entity_type="Certificate", fields: { type: "BREEAM", score: 75 }
+  entity_type="Certificate", fields: { type: "EFQM 700", rating: "Excellent" }
+
+Incorrect:
+  entity_type="BREEAM Certificate" (over-splitting — makes the graph too fragmented)
+
 ━━━ STRICT RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 - Every field MUST include "value", "type", AND "description". No exceptions.
@@ -437,6 +474,7 @@ _ACTION_PRIORITY = {
     "update_element": 3,
     "update_set": 3,
     "update_entity_schema": 4,
+    "update_entity_type_description": 4,
     "create_element_relationship": 5,
     "create_element_relationship_set": 5,
     "query": 6,
@@ -748,6 +786,99 @@ def handle_update_entity_schema(entity_type_name: str, new_fields: dict) -> str:
 
     field_summary = ", ".join(f"`{k}` ({v})" for k, v in added.items())
     return f"📐 **Schema updated for \"{entity_type_name}\":** registered {field_summary}."
+
+
+# ── Entity-level ontology expansion ───────────────────────────────────────────
+
+_ENTITY_DESCRIPTION_SYSTEM = """You are an ontology engineer. Given a set of elements belonging to an entity type, \
+analyse their names, field keys/values, and graph relationships, then write a rich semantic description of the entity type.
+
+The description MUST:
+1. Define what this entity type represents in the domain.
+2. List the key field dimensions observed (e.g. "type", "score", "status") and what they mean.
+3. Note recurring subtypes, categories, or standards seen across elements.
+4. Describe the role this entity type plays in the graph (what it connects to, how it is used).
+5. Be a single concise business-ready paragraph (3–6 sentences). No bullet lists.
+
+Return ONLY JSON: { "description": "<paragraph>" }"""
+
+
+def handle_update_entity_type_description(entity_type_name: str) -> str:
+    """
+    Scan all elements of an entity type and use the LLM to synthesise an
+    enriched semantic description, then persist it back to the ontology.
+    """
+    entity_types = db.list_entity_types()
+    et_obj = None
+    for et in entity_types:
+        if et["name"].lower() == entity_type_name.lower():
+            et_obj = et
+            break
+    if et_obj is None:
+        for et in entity_types:
+            if entity_type_name.lower() in et["name"].lower() or et["name"].lower() in entity_type_name.lower():
+                et_obj = et
+                break
+    if et_obj is None:
+        known = [e["name"] for e in entity_types]
+        return f"❌ Could not find entity type **\"{entity_type_name}\"**. Known: {known}"
+
+    all_els = db.list_elements()
+    elements = [e for e in all_els if e.get("entity_type_id") == et_obj["id"]]
+    if not elements:
+        return (
+            f"ℹ️ No elements found for entity type **\"{et_obj['name']}\"** "
+            f"— description unchanged. Add some elements first."
+        )
+
+    all_rels = db.list_element_relationships()
+    el_id_to_name = {e["id"]: e["name"] for e in all_els}
+    rel_type_map = {rt["id"]: rt["name"] for rt in db.list_relationship_types()}
+
+    summaries = []
+    for el in elements[:40]:  # cap at 40 to keep prompt manageable
+        fields = el.get("fields") or {}
+        flat_fields = {
+            k: (v.get("value") if isinstance(v, dict) else v)
+            for k, v in fields.items()
+        }
+        related = []
+        for r in all_rels:
+            if r.get("from_element_id") == el["id"]:
+                to_name = el_id_to_name.get(r.get("to_element_id"), "?")
+                rt = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                related.append(f"→{rt}→ {to_name}")
+            elif r.get("to_element_id") == el["id"]:
+                from_name = el_id_to_name.get(r.get("from_element_id"), "?")
+                rt = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
+                related.append(f"{from_name} →{rt}→ (this)")
+        summaries.append({
+            "name": el["name"],
+            "fields": flat_fields,
+            "relationships": related[:6],
+        })
+
+    user_msg = (
+        f"Entity Type: \"{et_obj['name']}\"\n"
+        f"Current description: \"{et_obj.get('description', '')}\"\n\n"
+        f"Elements ({len(elements)} total, showing {len(summaries)}):\n"
+        + json.dumps(summaries, indent=2, default=str)
+    )
+
+    result = _json_chat(_ENTITY_DESCRIPTION_SYSTEM, user_msg)
+    new_desc = (result.get("description") or "").strip()
+    if not new_desc:
+        return "❌ LLM did not return a valid description — try again."
+
+    success = db.update_entity_type_description(et_obj["id"], new_desc)
+    if not success:
+        return f"❌ Failed to save description for **\"{et_obj['name']}\"**."
+
+    return (
+        f"🧠 **Ontology updated for \"{et_obj['name']}\"** "
+        f"_(based on {len(elements)} element(s))_:\n\n"
+        f"> {new_desc}"
+    )
 
 
 # ── Field type inference ───────────────────────────────────────────────────────
@@ -1554,6 +1685,12 @@ def process_input(
                 action.get("entity_type", ""),
                 action.get("new_fields", {}),
             )
+            messages.append(msg)
+
+        # ── Update Entity Type Description (ontology expansion) ────────────────
+        elif atype == "update_entity_type_description":
+            result["mode"] = "ontology"
+            msg = handle_update_entity_type_description(action.get("entity_type", ""))
             messages.append(msg)
 
         # ── Create Entity Type ─────────────────────────────────────────────────

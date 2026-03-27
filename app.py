@@ -26,6 +26,7 @@ _SS_DEFAULTS = {
     "pending_actions": None,
     "active_element_id": None,
     "audit_log": [],
+    "reg_selected_types": [],   # list of entity type names currently checked
 }
 for _k, _v in _SS_DEFAULTS.items():
     if _k not in st.session_state:
@@ -133,6 +134,29 @@ def _build_registry_df(elements: list[dict], entity_map: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _render_element_fields_inline(el: dict):
+    """Compact field display used inside sidecar neighbor expanders."""
+    fields = el.get("fields") or {}
+    if not fields:
+        st.caption("_No fields recorded._")
+        return
+    for k, v in fields.items():
+        if isinstance(v, dict):
+            val   = v.get("value", "")
+            ftype = v.get("type", "text")
+            fdesc = v.get("description", "")
+            st.markdown(
+                f"<div style='margin-bottom:4px'><code>{k}</code> "
+                f"<span style='color:#666;font-size:0.78rem'>{ftype}</span>"
+                f" &nbsp;<b>{val}</b>"
+                + (f"<br><span style='color:#999;font-size:0.75rem;font-style:italic'>{fdesc}</span>" if fdesc else "")
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(f"<code>{k}</code>: **{v}**", unsafe_allow_html=True)
+
+
 def render_sidecar(element: dict, graph: dict):
     el_rels = graph.get("element_relationships", [])
     all_els = graph.get("elements", [])
@@ -177,35 +201,53 @@ def render_sidecar(element: dict, graph: dict):
 
     outbound = [r for r in el_rels if r.get("from_element_id") == sel_id]
     inbound  = [r for r in el_rels if r.get("to_element_id")   == sel_id]
+    el_by_id = {el["id"]: el for el in all_els}
 
     with sc_out:
         if outbound:
             for r in outbound:
-                to_name  = el_name_map.get(r.get("to_element_id"), "?")
+                nb_id    = r.get("to_element_id")
+                nb_el    = el_by_id.get(nb_id)
+                nb_name  = el_name_map.get(nb_id, "?")
                 rt       = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
-                to_et_id = next((el.get("entity_type_id") for el in all_els if el["id"] == r.get("to_element_id")), None)
-                to_etype = entity_map.get(to_et_id, "")
-                st.markdown(
-                    f"→ **{rt}** → **{to_name}** "
-                    f"<span style='color:#888;font-size:0.8rem'>{to_etype}</span>",
-                    unsafe_allow_html=True,
-                )
+                to_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
+                exp_label = f"→ {rt} → **{nb_name}** _{to_etype}_"
+                with st.expander(exp_label, expanded=False):
+                    if nb_el:
+                        _render_element_fields_inline(nb_el)
+                        if st.button(
+                            f"Navigate to {nb_name} →",
+                            key=f"nav_out_{sel_id}_{nb_id}",
+                            use_container_width=True,
+                        ):
+                            st.session_state.active_element_id = nb_id
+                            st.rerun()
+                    else:
+                        st.caption("Element not found.")
         else:
             st.info("No outbound relationships.")
 
     with sc_in:
         if inbound:
             for r in inbound:
-                from_name  = el_name_map.get(r.get("from_element_id"), "?")
+                nb_id      = r.get("from_element_id")
+                nb_el      = el_by_id.get(nb_id)
+                nb_name    = el_name_map.get(nb_id, "?")
                 rt         = rel_type_map.get(r.get("relationship_type_id"), "RELATED_TO")
-                fr_et_id   = next((el.get("entity_type_id") for el in all_els if el["id"] == r.get("from_element_id")), None)
-                from_etype = entity_map.get(fr_et_id, "")
-                st.markdown(
-                    f"**{from_name}** "
-                    f"<span style='color:#888;font-size:0.8rem'>{from_etype}</span>"
-                    f" → **{rt}** → (this)",
-                    unsafe_allow_html=True,
-                )
+                from_etype = entity_map.get(nb_el.get("entity_type_id") if nb_el else None, "")
+                exp_label  = f"**{nb_name}** _{from_etype}_ → {rt} → (this)"
+                with st.expander(exp_label, expanded=False):
+                    if nb_el:
+                        _render_element_fields_inline(nb_el)
+                        if st.button(
+                            f"Navigate to {nb_name} →",
+                            key=f"nav_in_{sel_id}_{nb_id}",
+                            use_container_width=True,
+                        ):
+                            st.session_state.active_element_id = nb_id
+                            st.rerun()
+                    else:
+                        st.caption("Element not found.")
         else:
             st.info("No inbound relationships.")
 
@@ -251,23 +293,51 @@ def render_smart_registry(graph: dict):
         st.info("No elements yet. Start chatting to add records to your knowledge graph.")
         return
 
-    # ── Search + filter bar ────────────────────────────────────────────────────
-    srch_col, et_col = st.columns([3, 1])
-    with srch_col:
-        global_search = st.text_input(
-            "search", placeholder="🔍 Search names, fields, values…",
-            key="reg_search", label_visibility="collapsed",
+    all_type_names = [e["name"] for e in entity_types]
+
+    # ── Entity type multi-select with All / Clear ──────────────────────────────
+    btn_col, ms_col = st.columns([0.22, 0.78])
+    with btn_col:
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("All", key="reg_select_all", use_container_width=True):
+                st.session_state["reg_type_ms"] = list(all_type_names)
+                st.rerun()
+        with b2:
+            if st.button("Clear", key="reg_clear_types", use_container_width=True):
+                st.session_state["reg_type_ms"] = []
+                st.rerun()
+
+    with ms_col:
+        selected_types: list[str] = st.multiselect(
+            "types",
+            options=all_type_names,
+            key="reg_type_ms",
+            label_visibility="collapsed",
+            placeholder="Select entity types to load elements…",
         )
-    with et_col:
-        et_names    = ["All types"] + [e["name"] for e in entity_types]
-        selected_et = st.selectbox("type", et_names, key="reg_et", label_visibility="collapsed")
+
+    # ── Search bar ─────────────────────────────────────────────────────────────
+    global_search = st.text_input(
+        "search", placeholder="🔍 Search names, fields, values…",
+        key="reg_search", label_visibility="collapsed",
+    )
+
+    # ── Guard: nothing selected → prompt ───────────────────────────────────────
+    if not selected_types:
+        st.markdown(
+            "<div style='text-align:center;padding:48px 20px;color:#666'>"
+            "<div style='font-size:2rem'>🗂</div>"
+            "<div style='margin-top:8px'>Select one or more entity types above to load elements.<br>"
+            "Use <b>All</b> to load everything at once.</div>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        return
 
     # ── Filtering ──────────────────────────────────────────────────────────────
-    filtered = list(elements)
-    if selected_et != "All types":
-        tgt_id   = next((e["id"] for e in entity_types if e["name"] == selected_et), None)
-        if tgt_id:
-            filtered = [el for el in filtered if el.get("entity_type_id") == tgt_id]
+    selected_et_ids = {e["id"] for e in entity_types if e["name"] in selected_types}
+    filtered = [el for el in elements if el.get("entity_type_id") in selected_et_ids]
 
     if global_search:
         gs = global_search.lower()
@@ -281,7 +351,7 @@ def render_smart_registry(graph: dict):
             return False
         filtered = [el for el in filtered if _el_matches(el)]
 
-    st.caption(f"Showing **{len(filtered)}** of **{len(elements)}** elements")
+    st.caption(f"Showing **{len(filtered)}** of **{len(elements)}** elements · types: {', '.join(selected_types)}")
 
     if not filtered:
         st.info("No elements match the current search/filter.")
@@ -308,12 +378,19 @@ def render_smart_registry(graph: dict):
         pass
 
     # ── Relational Sidecar ─────────────────────────────────────────────────────
+    # Priority: row selected in table → navigation via sidecar button
+    sidecar_id: int | None = None
     if selected_rows:
-        row_idx = selected_rows[0]
-        sel_id  = int(df.iloc[row_idx]["__id"])
-        sel_el  = next((el for el in elements if el["id"] == sel_id), None)
+        row_idx    = selected_rows[0]
+        sidecar_id = int(df.iloc[row_idx]["__id"])
+        st.session_state.active_element_id = sidecar_id
+    elif st.session_state.active_element_id:
+        sidecar_id = st.session_state.active_element_id
+
+    if sidecar_id:
+        # Look up in ALL elements (might be a different entity type than current filter)
+        sel_el = next((el for el in elements if el["id"] == sidecar_id), None)
         if sel_el:
-            st.session_state.active_element_id = sel_id
             st.markdown("---")
             render_sidecar(sel_el, graph)
 

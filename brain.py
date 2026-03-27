@@ -966,32 +966,81 @@ def handle_find_duplicates(entity_type: str) -> str:
     return "\n".join(lines)
 
 
-def handle_merge_two_elements(element_a_name: str, element_b_name: str) -> str:
-    """Explicitly merge two named elements. Older element (by ID) is the survivor."""
+def _connection_count(el_id: int, all_rels: list[dict]) -> int:
+    """Count how many relationships this element participates in."""
+    return sum(
+        1 for r in all_rels
+        if r.get("from_element_id") == el_id or r.get("to_element_id") == el_id
+    )
+
+
+def handle_merge_two_elements(
+    element_a_name: str,
+    element_b_name: str,
+    prefer_connected: bool = True,
+) -> str:
+    """
+    Merge two named elements.
+    - When both names are the same, picks two DISTINCT records (catches same-name clones).
+    - Survivor is whichever element has MORE connections (prefer_connected=True, default).
+      Tie-break: smaller ID (older record).
+    - Fields: survivor keeps its own values; unique fields from the loser are added
+      (union merge — never overwrites survivor's data).
+    """
+    same_name = element_a_name.strip().lower() == element_b_name.strip().lower()
     ca = _resolve_elements(element_a_name)
     cb = _resolve_elements(element_b_name)
+
     if not ca:
         return f"❌ Could not find **\"{element_a_name}\"**."
     if not cb:
         return f"❌ Could not find **\"{element_b_name}\"**."
-    el_a, el_b = ca[0], cb[0]
-    if el_a["id"] == el_b["id"]:
-        return f"ℹ️ Both names resolve to the same record — nothing to merge."
 
-    # Older element (smaller ID) is survivor
-    survivor_id = min(el_a["id"], el_b["id"])
-    to_delete_id = max(el_a["id"], el_b["id"])
-    survivor_name = el_a["name"] if el_a["id"] == survivor_id else el_b["name"]
-    deleted_name = el_b["name"] if el_a["id"] == survivor_id else el_a["name"]
+    if same_name or ca[0]["id"] == cb[0]["id"]:
+        # Pool all candidates with this name and pick two DISTINCT elements
+        by_id: dict[int, dict] = {}
+        for el in ca + cb:
+            by_id[el["id"]] = el
+        distinct = list(by_id.values())
+        if len(distinct) < 2:
+            return (
+                f"ℹ️ Only one record found for **\"{element_a_name}\"** — nothing to merge."
+            )
+        el_a, el_b = distinct[0], distinct[1]
+    else:
+        el_a, el_b = ca[0], cb[0]
+
+    # ── Choose survivor by connection count ───────────────────────────────────
+    if prefer_connected:
+        all_rels = db.list_element_relationships()
+        a_conn = _connection_count(el_a["id"], all_rels)
+        b_conn = _connection_count(el_b["id"], all_rels)
+        if b_conn > a_conn:
+            # Swap: el_b is more connected → it becomes survivor
+            el_a, el_b = el_b, el_a
+        elif a_conn == b_conn:
+            # Tie: older (smaller ID) is survivor
+            if el_b["id"] < el_a["id"]:
+                el_a, el_b = el_b, el_a
+
+    survivor_id = el_a["id"]
+    to_delete_id = el_b["id"]
+    survivor_name = el_a["name"]
+    deleted_name = el_b["name"]
 
     result = db.merge_elements_by_ids(survivor_id, to_delete_id)
     if not result.get("merged"):
         return f"❌ Merge failed: {result.get('reason', 'Unknown error')}"
 
+    conn_note = ""
+    if prefer_connected:
+        a_c = _connection_count(survivor_id, db.list_element_relationships())
+        conn_note = f" (kept as survivor: {a_c} connection(s))"
+
     return (
-        f"⚡ **Merged \"{deleted_name}\" into \"{survivor_name}\".**\n"
-        f"Survivor has **{result['total_fields_after_merge']} field(s)**. "
-        f"All relationships have been retargeted to **\"{survivor_name}\"**."
+        f"⚡ **Merged \"{deleted_name}\" → \"{survivor_name}\"{conn_note}.**\n"
+        f"Survivor now has **{result['total_fields_after_merge']} field(s)**. "
+        f"All relationships retargeted to **\"{survivor_name}\"**."
     )
 
 

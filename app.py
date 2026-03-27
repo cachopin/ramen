@@ -329,20 +329,9 @@ def render_smart_registry(graph: dict):
 
     all_type_names = [e["name"] for e in entity_types]
 
-    # ── Entity type multi-select with All / Clear ──────────────────────────────
-    btn_col, ms_col = st.columns([0.22, 0.78])
-    with btn_col:
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button("All", key="reg_select_all", use_container_width=True):
-                st.session_state["reg_type_ms"] = list(all_type_names)
-                st.rerun()
-        with b2:
-            if st.button("Clear", key="reg_clear_types", use_container_width=True):
-                st.session_state["reg_type_ms"] = []
-                st.rerun()
-
-    with ms_col:
+    # ── Entity type multi-select with All button ──────────────────────────────
+    rc1, rc2 = st.columns([5, 1])
+    with rc1:
         # Restore previously-selected types (filtered to types that still exist)
         _prior = [t for t in st.session_state.get("reg_type_ms", []) if t in all_type_names]
         selected_types: list[str] = st.multiselect(
@@ -350,9 +339,13 @@ def render_smart_registry(graph: dict):
             options=all_type_names,
             default=_prior,
             label_visibility="collapsed",
-            placeholder="Select entity types to load elements…",
+            placeholder="Select entity types… (use X to clear)",
+            key="reg_type_ms",
         )
-        st.session_state["reg_type_ms"] = selected_types
+    with rc2:
+        if st.button("All", key="reg_select_all", use_container_width=True):
+            st.session_state["reg_type_ms"] = list(all_type_names)
+            st.rerun()
 
     # ── Search bar ─────────────────────────────────────────────────────────────
     global_search = st.text_input(

@@ -9,3 +9,4 @@ pyvis
 networkx
 pandas
 llama-index-core
+streamlit-agraph

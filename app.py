@@ -449,12 +449,14 @@ def render_smart_registry(graph: dict):
 
 def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None):
     """Compact graph rendered inside the Registry tab.
-    `pool` is pre-filtered by the registry's entity-type selection and used for
-    the 'All' view, but when focusing on a specific element we always show ALL
-    its neighbors regardless of the type filter.
+    Uses streamlit-agraph for native click-to-navigate (returns clicked node ID
+    directly to Python — no iframe sandbox hacks needed).
+    `pool` is pre-filtered by the registry's entity-type selection for the
+    'All' view; focus mode always shows all neighbors regardless of type filter.
     """
+    from streamlit_agraph import agraph, Node, Edge, Config as AGraphConfig
+
     all_elements = graph.get("elements", [])
-    el_by_id     = {el["id"]: el for el in all_elements}
     el_rels      = graph.get("element_relationships", [])
     entity_map   = {e["id"]: e["name"] for e in graph.get("ontology_entities", [])}
     rel_type_map = {r["id"]: r["name"] for r in graph.get("ontology_relationships", [])}
@@ -489,16 +491,15 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
                 ids.add(fid)
         return ids
 
-    # Determine focus node
+    # Determine focus node set
     focus_ids: set[int] = set()
     focus_el_id: int | None = None
-    focus_mode = False   # True = single-element focus (ignore type filter for neighbors)
+    focus_mode = False  # True = use all_elements for lookup (cross-type neighbors)
 
     if ig_show_all:
         focus_ids = set(pool_ids)
     elif ig_search:
         term = ig_search.lower()
-        # Search across ALL elements (not just pool) so cross-type elements are findable
         matches = [el for el in all_elements if term in el["name"].lower()]
         if not matches:
             st.caption("No elements match that name.")
@@ -521,27 +522,24 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
                 focus_ids   = _expand_neighbors(focus_el_id)
                 focus_mode  = True
     elif active_el_id:
-        # Active element may or may not be in the pool — always show it + its neighbors
         focus_el_id = active_el_id
         focus_ids   = _expand_neighbors(active_el_id)
         focus_mode  = True
     else:
-        # Fallback: show all if pool is small enough, else prompt
         if len(pool) <= 40:
             focus_ids = set(pool_ids)
         else:
             st.markdown(
                 "<div style='text-align:center;padding:32px 20px;color:#666'>"
                 "<div style='font-size:2rem'>🕸</div>"
-                "<div style='margin-top:8px'>Select an element in the table above, or use the search to focus the graph.</div>"
-                "</div>",
+                "<div style='margin-top:8px'>Select an element in the table above, "
+                "or use the search to focus the graph.</div></div>",
                 unsafe_allow_html=True,
             )
             st.caption(f"Pool: **{len(pool)}** elements · **{len(el_rels)}** relationships total")
             return
 
-    # In focus mode pull from ALL elements; in pool mode stick to the type filter
-    source_pool = all_elements if focus_mode else pool
+    source_pool  = all_elements if focus_mode else pool
     visible_els  = [el for el in source_pool if el["id"] in focus_ids]
     visible_ids  = {el["id"] for el in visible_els}
     visible_rels = [
@@ -553,94 +551,97 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
         st.caption("Nothing to show — adjust search or enable 'All'.")
         return
 
-    try:
-        from pyvis.network import Network
-        import tempfile
+    # ── Build agraph nodes & edges ──────────────────────────────────────────
+    etype_color_map: dict[str, str] = {}
+    ag_nodes: list[Node] = []
+    ag_edges: list[Edge] = []
 
-        net = Network(height="430px", width="100%", directed=True,
-                      bgcolor="#0e1117", font_color="white")
-        net.barnes_hut()
+    for el in visible_els:
+        etype = entity_map.get(el.get("entity_type_id"), "?")
+        if etype not in etype_color_map:
+            etype_color_map[etype] = _GRAPH_COLORS[len(etype_color_map) % len(_GRAPH_COLORS)]
 
-        etype_colors: dict[str, str] = {}
+        is_hub  = el["id"] == focus_el_id
+        c       = conn_counts.get(el["id"], 0)
+        size    = 20 + min(c * 3, 25)
+        color   = "#ffffff" if is_hub else etype_color_map[etype]
+        fcolor  = "#111111" if is_hub else "#ffffff"
 
-        for el in visible_els:
-            etype = entity_map.get(el.get("entity_type_id"), "?")
-            if etype not in etype_colors:
-                etype_colors[etype] = _GRAPH_COLORS[len(etype_colors) % len(_GRAPH_COLORS)]
+        fields = el.get("fields") or {}
+        tooltip = f"[{etype}] {el['name']} | {c} connection(s)"
+        for k, v in list(fields.items())[:4]:
+            val = v.get("value", v) if isinstance(v, dict) else v
+            tooltip += f"\n{k}: {val}"
 
-            c      = conn_counts.get(el["id"], 0)
-            size   = 18 + min(c * 4, 32)
-            is_hub = el["id"] == focus_el_id
+        ag_nodes.append(Node(
+            id=str(el["id"]),
+            label=el["name"],
+            title=tooltip,
+            size=size + (8 if is_hub else 0),
+            color=color,
+            font={"color": fcolor, "size": 13},
+            borderWidth=4 if is_hub else 1,
+            borderWidthSelected=4,
+        ))
 
-            fields = el.get("fields") or {}
-            field_lines = "\n".join(
-                f"{k}: {v.get('value', v) if isinstance(v, dict) else v}"
-                for k, v in list(fields.items())[:5]
-            )
-            title = f"[{etype}] {el['name']}\n{c} connection(s)\n{field_lines}"
+    for rel in visible_rels:
+        label = rel_type_map.get(rel.get("relationship_type_id"), "")
+        ag_edges.append(Edge(
+            source=str(rel["from_element_id"]),
+            target=str(rel["to_element_id"]),
+            label=label,
+            color="#888888",
+            font={"size": 9, "color": "#aaaaaa"},
+            arrows="to",
+        ))
 
-            net.add_node(
-                el["id"],
-                label=el["name"],
-                title=title,
-                color="#ffffff" if is_hub else etype_colors[etype],
-                size=size + (12 if is_hub else 0),
-                borderWidth=4 if is_hub else 1,
-                font={"color": "#111" if is_hub else "white", "size": 13 if is_hub else 11},
-            )
+    ag_config = AGraphConfig(
+        height=460,
+        width="100%",
+        directed=True,
+        physics=True,
+        hierarchical=False,
+        nodeHighlightBehavior=True,
+        highlightColor="#f0f0f0",
+        collapsible=False,
+        node={"labelProperty": "label", "renderLabel": True},
+        link={"labelProperty": "label", "renderLabel": True},
+    )
 
-        for rel in visible_rels:
-            label = rel_type_map.get(rel.get("relationship_type_id"), "")
-            src_c = conn_counts.get(rel.get("from_element_id"), 1)
-            tgt_c = conn_counts.get(rel.get("to_element_id"), 1)
-            width = max(1, min(int((src_c + tgt_c) / 5), 5))
-            net.add_edge(rel["from_element_id"], rel["to_element_id"],
-                         label=label, width=width)
+    clicked_node = agraph(nodes=ag_nodes, edges=ag_edges, config=ag_config)
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".html", mode="w") as f:
-            net.save_graph(f.name)
-            html = open(f.name).read()
-            _os.unlink(f.name)
+    # ── Handle node click → navigate ────────────────────────────────────────
+    if clicked_node:
+        try:
+            clicked_id = int(clicked_node)
+        except (ValueError, TypeError):
+            clicked_id = None
 
-        # Inject click-to-navigate: clicking a node sets ?ramen_node=<id> on the
-        # parent (Streamlit) window, which triggers a rerun and navigates to it.
-        _click_js = """
-<script>
-(function waitForNetwork() {
-    if (typeof network === 'undefined') { setTimeout(waitForNetwork, 100); return; }
-    network.on("click", function(params) {
-        if (params.nodes && params.nodes.length > 0) {
-            var nodeId = params.nodes[0];
-            try {
-                window.parent.location.search = '?ramen_node=' + nodeId;
-            } catch(e) {
-                window.location.search = '?ramen_node=' + nodeId;
-            }
-        }
-    });
-    // Subtle cursor hint
-    document.getElementById('mynetwork').style.cursor = 'pointer';
-})();
-</script>
-"""
-        html = html.replace("</body>", _click_js + "</body>")
+        if clicked_id and clicked_id != active_el_id:
+            clicked_el = next((el for el in all_elements if el["id"] == clicked_id), None)
+            if clicked_el:
+                et_name = entity_map.get(clicked_el.get("entity_type_id"))
+                if et_name:
+                    cur_ms = list(st.session_state.get("reg_type_ms", []))
+                    if et_name not in cur_ms:
+                        cur_ms.append(et_name)
+                        st.session_state["reg_type_ms"] = cur_ms
+            st.session_state.active_element_id = clicked_id
+            st.session_state.nav_override = True
+            st.rerun()
 
-        st.components.v1.html(html, height=450, scrolling=False)
-
-        if etype_colors:
-            legend = " &nbsp;&nbsp; ".join(
-                f"<span style='color:{c};font-weight:bold'>■</span> {t}"
-                for t, c in etype_colors.items()
-            )
-            st.markdown(f"**Legend:** {legend}", unsafe_allow_html=True)
-
-        st.caption(
-            f"**{len(visible_els)}** node(s) · **{len(visible_rels)}** edge(s) "
-            f"· White = selected · click any node to navigate · tick 'All' to expand"
+    # ── Legend & caption ────────────────────────────────────────────────────
+    if etype_color_map:
+        legend = " &nbsp;&nbsp; ".join(
+            f"<span style='color:{c};font-weight:bold'>■</span> {t}"
+            for t, c in etype_color_map.items()
         )
+        st.markdown(f"**Legend:** {legend}", unsafe_allow_html=True)
 
-    except ImportError:
-        st.json({"visible": [el["name"] for el in visible_els]})
+    st.caption(
+        f"**{len(visible_els)}** node(s) · **{len(visible_rels)}** edge(s) "
+        "· Click any node to navigate to it · 'All' shows the full filtered set"
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════

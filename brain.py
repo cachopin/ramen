@@ -200,6 +200,25 @@ Emergent Schema and Inference-First principles.
    Extract ALL mentioned numbers, dates, locations, emails, percentages as typed fields.
    The role/position of a person MUST be extracted as a field, not just inferred.
 
+4b. MULTI-VALUE FIELDS → USE RELATIONSHIPS, NOT DUPLICATE FIELDS
+   CRITICAL RULE: An element's field can only hold ONE value. If the user provides
+   a SECOND value for a field that already exists on an element, you MUST model it
+   as a RELATIONSHIP, not as a new field with a modified name.
+
+   FORBIDDEN patterns:
+     ✗ additional_year, year_2, secondary_year, year_also, extra_year
+     ✗ secondary_provider, provider_2, additional_location
+   These are all signs that you tried to store multiple values in fields.
+
+   CORRECT pattern: emit create_element_relationship to an existing entity.
+   Example: element "Project X" already has year=2026. User says "also in 2027":
+     → DO NOT create field "additional_year: 2027"
+     → DO emit: { "type": "create_element_relationship", "from_element": "Project X",
+                  "to_element": "2027", "to_entity_type": "Calendar", "relationship_type": "PART_OF" }
+
+   This rule applies to ALL field types — dates, text, numbers, etc.
+   Relationships are the ONLY mechanism for modeling multiple values of the same concept.
+
 5. SCHEMA PROPAGATION
    After every create_element or update_element with new fields, emit update_entity_schema
    to register the field types on the parent entity type. This enables query-time filtering.
@@ -1581,36 +1600,42 @@ def _smart_create_relationship(
     from_id: int, to_id: int,
     rel_type_id: int, rel_type_name: str, description: str,
 ) -> list[str]:
-    msgs = []
-    is_hierarchy = rel_type_name.lower().replace(" ", "_") in _HIERARCHY_REL_TYPES
+    """
+    Create a relationship, guarding only against true duplicates and reverse
+    conflicts on hierarchy types.
 
+    IMPORTANT: An element CAN have multiple edges of the same type to
+    DIFFERENT targets (e.g. a Project can be PART_OF both "2026" and "2027").
+    We never delete other edges of the same type — that would destroy valid data.
+    The only things we block are:
+      1. Exact duplicate: (from_id, to_id, rel_type_id) already exists → skip.
+      2. Reverse conflict on hierarchy types: if A→B exists, reject B→A.
+    """
+    msgs = []
+
+    # ── 1. Block exact duplicate ───────────────────────────────────────────────
+    try:
+        dup_check = (
+            db.get_client()
+            .table("element_relationships")
+            .select("id")
+            .eq("from_element_id", from_id)
+            .eq("to_element_id", to_id)
+            .eq("relationship_type_id", rel_type_id)
+            .execute()
+        ).data or []
+        if dup_check:
+            msgs.append("ℹ️ That relationship already exists — skipped.")
+            return msgs
+    except Exception:
+        pass
+
+    # ── 2. Block reverse conflict on hierarchy types ───────────────────────────
+    is_hierarchy = rel_type_name.lower().replace(" ", "_") in _HIERARCHY_REL_TYPES
     if is_hierarchy:
-        # Remove reverse conflict (same type going the other way)
         conflict = db.delete_relationship(to_id, from_id, rel_type_id)
         if conflict.get("deleted"):
             msgs.append(f"⚠️ Removed conflicting reverse **{rel_type_name}** link.")
-
-        # Single-parent enforcement: if from_id already has SAME rel type to a
-        # DIFFERENT target, delete it so there's only one parent of this type.
-        try:
-            existing = (
-                db.get_client()
-                .table("element_relationships")
-                .select("id,to_element_id")
-                .eq("from_element_id", from_id)
-                .eq("relationship_type_id", rel_type_id)
-                .execute()
-            ).data or []
-            for row in existing:
-                old_to = row.get("to_element_id")
-                if old_to and old_to != to_id:
-                    db.delete_relationship(from_id, old_to, rel_type_id)
-                    msgs.append(
-                        f"↩️ Replaced old **{rel_type_name}** link "
-                        f"(was pointing elsewhere — now updated)."
-                    )
-        except Exception:
-            pass
 
     rel = db.create_element_relationship(from_id, to_id, rel_type_id, description)
     msgs.append("ok" if rel else "❌ Failed to save the relationship.")

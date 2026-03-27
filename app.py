@@ -449,8 +449,12 @@ def render_smart_registry(graph: dict):
 
 def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None):
     """Compact graph rendered inside the Registry tab.
-    `pool` is already filtered by the registry's entity-type selection.
+    `pool` is pre-filtered by the registry's entity-type selection and used for
+    the 'All' view, but when focusing on a specific element we always show ALL
+    its neighbors regardless of the type filter.
     """
+    all_elements = graph.get("elements", [])
+    el_by_id     = {el["id"]: el for el in all_elements}
     el_rels      = graph.get("element_relationships", [])
     entity_map   = {e["id"]: e["name"] for e in graph.get("ontology_entities", [])}
     rel_type_map = {r["id"]: r["name"] for r in graph.get("ontology_relationships", [])}
@@ -474,26 +478,34 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
     with ig_c2:
         ig_show_all = st.checkbox("All", key="inline_graph_all", value=False)
 
+    def _expand_neighbors(center_id: int) -> set[int]:
+        """Return center + all directly connected element IDs (cross-type)."""
+        ids: set[int] = {center_id}
+        for r in el_rels:
+            fid, tid = r.get("from_element_id"), r.get("to_element_id")
+            if fid == center_id and tid:
+                ids.add(tid)
+            elif tid == center_id and fid:
+                ids.add(fid)
+        return ids
+
     # Determine focus node
     focus_ids: set[int] = set()
     focus_el_id: int | None = None
+    focus_mode = False   # True = single-element focus (ignore type filter for neighbors)
 
     if ig_show_all:
         focus_ids = set(pool_ids)
     elif ig_search:
         term = ig_search.lower()
-        matches = [el for el in pool if term in el["name"].lower()]
+        # Search across ALL elements (not just pool) so cross-type elements are findable
+        matches = [el for el in all_elements if term in el["name"].lower()]
         if not matches:
-            st.caption("No elements match that name in the current filter.")
+            st.caption("No elements match that name.")
         elif len(matches) == 1:
             focus_el_id = matches[0]["id"]
-            focus_ids.add(focus_el_id)
-            for r in el_rels:
-                fid, tid = r.get("from_element_id"), r.get("to_element_id")
-                if fid == focus_el_id and tid in pool_ids:
-                    focus_ids.add(tid)
-                elif tid == focus_el_id and fid in pool_ids:
-                    focus_ids.add(fid)
+            focus_ids   = _expand_neighbors(focus_el_id)
+            focus_mode  = True
         else:
             opts = {
                 f"{el['name']} ({entity_map.get(el.get('entity_type_id'), '?')}) — id:{el['id']}": el["id"]
@@ -506,22 +518,13 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
             )
             if chosen:
                 focus_el_id = opts[chosen]
-                focus_ids.add(focus_el_id)
-                for r in el_rels:
-                    fid, tid = r.get("from_element_id"), r.get("to_element_id")
-                    if fid == focus_el_id and tid in pool_ids:
-                        focus_ids.add(tid)
-                    elif tid == focus_el_id and fid in pool_ids:
-                        focus_ids.add(fid)
-    elif active_el_id and active_el_id in pool_ids:
+                focus_ids   = _expand_neighbors(focus_el_id)
+                focus_mode  = True
+    elif active_el_id:
+        # Active element may or may not be in the pool — always show it + its neighbors
         focus_el_id = active_el_id
-        focus_ids.add(active_el_id)
-        for r in el_rels:
-            fid, tid = r.get("from_element_id"), r.get("to_element_id")
-            if fid == active_el_id and tid in pool_ids:
-                focus_ids.add(tid)
-            elif tid == active_el_id and fid in pool_ids:
-                focus_ids.add(fid)
+        focus_ids   = _expand_neighbors(active_el_id)
+        focus_mode  = True
     else:
         # Fallback: show all if pool is small enough, else prompt
         if len(pool) <= 40:
@@ -537,7 +540,9 @@ def render_inline_graph(graph: dict, pool: list[dict], active_el_id: int | None)
             st.caption(f"Pool: **{len(pool)}** elements · **{len(el_rels)}** relationships total")
             return
 
-    visible_els  = [el for el in pool if el["id"] in focus_ids]
+    # In focus mode pull from ALL elements; in pool mode stick to the type filter
+    source_pool = all_elements if focus_mode else pool
+    visible_els  = [el for el in source_pool if el["id"] in focus_ids]
     visible_ids  = {el["id"] for el in visible_els}
     visible_rels = [
         r for r in el_rels

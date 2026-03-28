@@ -19,6 +19,9 @@ st.set_page_config(
 )
 
 # ── Session state ───────────────────────────────────────────────────────────────
+_DEFAULT_INSTANCE_ID   = "00000000-0000-0000-0000-000000000001"
+_DEFAULT_INSTANCE_NAME = "default"
+
 _SS_DEFAULTS = {
     "messages": [],
     "last_result": None,
@@ -28,6 +31,8 @@ _SS_DEFAULTS = {
     "nav_override": False,      # True when Navigate button was just clicked
     "audit_log": [],
     "reg_selected_types": [],   # list of entity type names currently checked
+    "active_instance_id":   _DEFAULT_INSTANCE_ID,
+    "active_instance_name": _DEFAULT_INSTANCE_NAME,
 }
 for _k, _v in _SS_DEFAULTS.items():
     if _k not in st.session_state:
@@ -72,9 +77,9 @@ def _is_rejection(text: str) -> bool:
 
 # ── Data loader ─────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=5)
-def load_graph() -> dict:
+def load_graph(instance_id: str) -> dict:
     try:
-        return db.get_full_graph()
+        return db.get_full_graph(instance_id)
     except Exception as e:
         st.error(f"Database connection error: {e}")
         return {
@@ -308,7 +313,8 @@ def render_sidecar(element: dict, graph: dict):
                     cmd = f'link "{target_name}" to "{element["name"]}" via {rt_name}'
                 with st.spinner("Creating link…"):
                     try:
-                        res = brain.process_input(cmd, chat_history=[])
+                        _iid = st.session_state.active_instance_id
+                        res = brain.process_input(cmd, _iid, chat_history=[])
                         _append_audit(cmd, res)
                         st.session_state.last_result = res
                         load_graph.clear()
@@ -1019,6 +1025,70 @@ with title_col:
     st.title("RAMEN: Relational Agentic Memory & Emergent Network")
     st.caption("Your living, agent-managed knowledge graph. Replace loose spreadsheets for good.")
 
+# ── Instance Selector ─────────────────────────────────────────────────────────
+try:
+    _all_instances = db.list_instances()
+except Exception:
+    _all_instances = []
+
+_inst_col1, _inst_col2, _inst_col3 = st.columns([2, 1, 1], gap="small")
+with _inst_col1:
+    _inst_options = {i["name"]: i["id"] for i in _all_instances} if _all_instances else {_DEFAULT_INSTANCE_NAME: _DEFAULT_INSTANCE_ID}
+    _inst_names = list(_inst_options.keys())
+    _cur_name = st.session_state.active_instance_name
+    _cur_idx = _inst_names.index(_cur_name) if _cur_name in _inst_names else 0
+    _sel_name = st.selectbox(
+        "🗂 Active Knowledge Base",
+        _inst_names,
+        index=_cur_idx,
+        label_visibility="collapsed",
+        key="inst_selector",
+    )
+    if _sel_name != st.session_state.active_instance_name:
+        st.session_state.active_instance_name = _sel_name
+        st.session_state.active_instance_id   = _inst_options[_sel_name]
+        st.session_state.active_element_id    = None
+        st.session_state.pending_request      = None
+        st.session_state.pending_actions      = None
+        load_graph.clear()
+        st.rerun()
+
+with _inst_col2:
+    _new_inst_name = st.text_input(
+        "New KB name", placeholder="New knowledge base…",
+        label_visibility="collapsed", key="new_inst_name"
+    )
+with _inst_col3:
+    if st.button("＋ Create KB", use_container_width=True):
+        _ni = _new_inst_name.strip()
+        if _ni:
+            try:
+                _created = db.create_instance(_ni)
+                if _created:
+                    st.session_state.active_instance_id   = _created["id"]
+                    st.session_state.active_instance_name = _created["name"]
+                    st.session_state.active_element_id    = None
+                    st.session_state.pending_request      = None
+                    st.session_state.pending_actions      = None
+                    load_graph.clear()
+                    st.success(f"Created **\"{_ni}\"** (code: {_created.get('code', '?')})")
+                    st.rerun()
+                else:
+                    st.error("Failed to create knowledge base.")
+            except Exception as _e:
+                st.error(f"Error: {_e}")
+        else:
+            st.warning("Enter a name for the new knowledge base.")
+
+st.markdown(
+    f"<div style='color:#666;font-size:0.8rem;margin-bottom:4px'>"
+    f"Knowledge base: <b>{st.session_state.active_instance_name}</b> "
+    f"· code: <code>{st.session_state.active_instance_id[:8]}</code>"
+    f"</div>",
+    unsafe_allow_html=True,
+)
+st.divider()
+
 chat_col, main_col = st.columns([1, 2], gap="large")
 
 # ── Chat ────────────────────────────────────────────────────────────────────────
@@ -1052,10 +1122,12 @@ with chat_col:
                 history = st.session_state.messages[:-1]
 
                 _focused_id = st.session_state.get("active_element_id")
+                _iid = st.session_state.active_instance_id
                 if st.session_state.pending_request and st.session_state.pending_actions:
                     if _is_confirmation(user_input):
                         result = brain.process_input(
                             st.session_state.pending_request,
+                            _iid,
                             chat_history=history,
                             confirmed=True,
                             pending_actions=st.session_state.pending_actions,
@@ -1076,11 +1148,11 @@ with chat_col:
                         st.session_state.pending_request = None
                         st.session_state.pending_actions = None
                         result = brain.process_input(
-                            user_input, chat_history=history, focused_element_id=_focused_id
+                            user_input, _iid, chat_history=history, focused_element_id=_focused_id
                         )
                 else:
                     result = brain.process_input(
-                        user_input, chat_history=history, focused_element_id=_focused_id
+                        user_input, _iid, chat_history=history, focused_element_id=_focused_id
                     )
 
                 if result.get("pending_confirmation"):
@@ -1109,7 +1181,7 @@ with chat_col:
 
 # ── Main panel ──────────────────────────────────────────────────────────────────
 with main_col:
-    graph = load_graph()
+    graph = load_graph(st.session_state.active_instance_id)
 
     # If we just navigated via a graph-node click, ensure the element's entity
     # type is present in the registry filter so it becomes visible.

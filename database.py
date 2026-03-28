@@ -1,7 +1,11 @@
 """
 database.py — Supabase interaction layer for Ramen.
 
+All data operations are scoped to an instance_id — a UUID that represents one
+isolated knowledge graph. No data crosses instance boundaries.
+
 Operations:
+  - Instance CRUD: list_instances / create_instance / get_instance
   - CRUD for ontology_entities, ontology_relationships, elements, element_relationships
   - Embedding generation (text-embedding-3-small) stored on every write
   - Semantic search (pgvector RPC, with fallback)
@@ -13,6 +17,7 @@ Operations:
 
 import os
 import json
+import uuid as _uuid_mod
 from typing import Optional
 
 import openai
@@ -53,20 +58,83 @@ def _element_embed_text(name: str, fields: dict) -> str:
     return f"{name} {field_summary}"
 
 
-# ── Ontology Entities ──────────────────────────────────────────────────────────
+# ── Instances ──────────────────────────────────────────────────────────────────
 
-def list_entity_types() -> list[dict]:
+def list_instances() -> list[dict]:
     client = get_client()
-    res = client.table("ontology_entities").select("id,name,description,created_at").execute()
+    res = client.table("instances").select("id,name,code,created_at").order("created_at").execute()
     return res.data or []
 
 
-def create_entity_type(name: str, description: str) -> dict:
+def create_instance(name: str) -> dict:
+    """Create a new instance with an auto-generated short code."""
+    client = get_client()
+    new_id = str(_uuid_mod.uuid4())
+    code = new_id[:8]  # first 8 hex chars, guaranteed unique via UUID
+    res = (
+        client.table("instances")
+        .insert({"id": new_id, "name": name, "code": code})
+        .execute()
+    )
+    return res.data[0] if res.data else {}
+
+
+def get_instance(instance_id: str) -> Optional[dict]:
+    client = get_client()
+    res = (
+        client.table("instances")
+        .select("id,name,code,created_at")
+        .eq("id", instance_id)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def update_instance_name(instance_id: str, new_name: str) -> bool:
+    client = get_client()
+    try:
+        client.table("instances").update({"name": new_name}).eq("id", instance_id).execute()
+        return True
+    except Exception as e:
+        print(f"[DB] update_instance_name error: {e}", flush=True)
+        return False
+
+
+def delete_instance(instance_id: str) -> bool:
+    """Delete an instance and ALL its data (cascades via FK)."""
+    client = get_client()
+    try:
+        client.table("instances").delete().eq("id", instance_id).execute()
+        return True
+    except Exception as e:
+        print(f"[DB] delete_instance error: {e}", flush=True)
+        return False
+
+
+# ── Ontology Entities ──────────────────────────────────────────────────────────
+
+def list_entity_types(instance_id: str) -> list[dict]:
+    client = get_client()
+    res = (
+        client.table("ontology_entities")
+        .select("id,name,description,created_at")
+        .eq("instance_id", instance_id)
+        .execute()
+    )
+    return res.data or []
+
+
+def create_entity_type(name: str, description: str, instance_id: str) -> dict:
     client = get_client()
     embedding = embed(_entity_embed_text(name, description))
     res = (
         client.table("ontology_entities")
-        .insert({"name": name, "description": description, "embedding": embedding})
+        .insert({
+            "name": name,
+            "description": description,
+            "embedding": embedding,
+            "instance_id": instance_id,
+        })
         .execute()
     )
     return res.data[0] if res.data else {}
@@ -110,6 +178,7 @@ def update_entity_embedding(entity_id: int) -> None:
 
 def semantic_search_entity_types(
     query_embedding: list[float],
+    instance_id: str,
     threshold: float = 0.70,
     count: int = 5,
 ) -> list[dict]:
@@ -117,7 +186,12 @@ def semantic_search_entity_types(
     try:
         res = client.rpc(
             "match_entity_types",
-            {"query_embedding": query_embedding, "match_threshold": threshold, "match_count": count},
+            {
+                "query_embedding": query_embedding,
+                "match_threshold": threshold,
+                "match_count": count,
+                "p_instance_id": instance_id,
+            },
         ).execute()
         return res.data or []
     except Exception:
@@ -126,9 +200,14 @@ def semantic_search_entity_types(
 
 # ── Ontology Relationships ─────────────────────────────────────────────────────
 
-def list_relationship_types() -> list[dict]:
+def list_relationship_types(instance_id: str) -> list[dict]:
     client = get_client()
-    res = client.table("ontology_relationships").select("*").execute()
+    res = (
+        client.table("ontology_relationships")
+        .select("*")
+        .eq("instance_id", instance_id)
+        .execute()
+    )
     return res.data or []
 
 
@@ -137,6 +216,7 @@ def create_relationship_type(
     description: str,
     from_entity_type_id: int,
     to_entity_type_id: int,
+    instance_id: str,
 ) -> dict:
     client = get_client()
     res = (
@@ -147,6 +227,7 @@ def create_relationship_type(
                 "description": description,
                 "from_entity_type_id": from_entity_type_id,
                 "to_entity_type_id": to_entity_type_id,
+                "instance_id": instance_id,
             }
         )
         .execute()
@@ -154,8 +235,8 @@ def create_relationship_type(
     return res.data[0] if res.data else {}
 
 
-def get_or_create_same_as_rel_type(entity_type_id: int) -> Optional[int]:
-    rel_types = list_relationship_types()
+def get_or_create_same_as_rel_type(entity_type_id: int, instance_id: str) -> Optional[int]:
+    rel_types = list_relationship_types(instance_id)
     for r in rel_types:
         if r["name"].upper() == "SAME_AS" and r.get("from_entity_type_id") == entity_type_id:
             return r["id"]
@@ -165,6 +246,7 @@ def get_or_create_same_as_rel_type(entity_type_id: int) -> Optional[int]:
             "Marks two elements as referring to the same real-world entity.",
             entity_type_id,
             entity_type_id,
+            instance_id,
         )
         return rel.get("id")
     except Exception:
@@ -173,16 +255,20 @@ def get_or_create_same_as_rel_type(entity_type_id: int) -> Optional[int]:
 
 # ── Elements ───────────────────────────────────────────────────────────────────
 
-def list_elements(entity_type_id: Optional[int] = None) -> list[dict]:
+def list_elements(instance_id: str, entity_type_id: Optional[int] = None) -> list[dict]:
     client = get_client()
-    query = client.table("elements").select("id,name,entity_type_id,fields,created_at")
+    query = (
+        client.table("elements")
+        .select("id,name,entity_type_id,fields,created_at")
+        .eq("instance_id", instance_id)
+    )
     if entity_type_id is not None:
         query = query.eq("entity_type_id", entity_type_id)
     res = query.execute()
     return res.data or []
 
 
-def create_element(name: str, entity_type_id: int, fields: dict) -> dict:
+def create_element(name: str, entity_type_id: int, fields: dict, instance_id: str) -> dict:
     client = get_client()
     embedding = embed(_element_embed_text(name, fields))
     res = (
@@ -193,6 +279,7 @@ def create_element(name: str, entity_type_id: int, fields: dict) -> dict:
                 "entity_type_id": entity_type_id,
                 "fields": fields,
                 "embedding": embedding,
+                "instance_id": instance_id,
             }
         )
         .execute()
@@ -211,7 +298,7 @@ def force_set_element_fields(element_id: int, fields_override: dict) -> dict:
         return {}
     current_fields: dict = dict(existing.get("fields") or {})
     for key, new_val in fields_override.items():
-        current_fields[key] = new_val  # hard overwrite for set operations
+        current_fields[key] = new_val
     embedding = embed(_element_embed_text(existing["name"], current_fields))
     client = get_client()
     res = (
@@ -271,7 +358,6 @@ def delete_element(element_id: int) -> dict:
     Returns { deleted: bool, id: int }
     """
     client = get_client()
-    # Cascade: remove all relationships involving this element first
     try:
         client.table("element_relationships").delete().eq("from_element_id", element_id).execute()
         client.table("element_relationships").delete().eq("to_element_id", element_id).execute()
@@ -281,15 +367,20 @@ def delete_element(element_id: int) -> dict:
     return {"deleted": True, "id": element_id}
 
 
-def find_elements_by_name(name: str, threshold: float = 0.78) -> list[dict]:
+def find_elements_by_name(
+    name: str,
+    instance_id: str,
+    threshold: float = 0.78,
+) -> list[dict]:
     """
-    Find elements by name: ILIKE first, embedding fallback.
+    Find elements by name within an instance: ILIKE first, embedding fallback.
     Returns all matches regardless of entity type.
     """
     client = get_client()
     res = (
         client.table("elements")
         .select("id,name,entity_type_id,fields,created_at")
+        .eq("instance_id", instance_id)
         .ilike("name", f"%{name}%")
         .execute()
     )
@@ -300,7 +391,12 @@ def find_elements_by_name(name: str, threshold: float = 0.78) -> list[dict]:
         try:
             res2 = client.rpc(
                 "match_elements_global",
-                {"query_embedding": query_embedding, "match_threshold": threshold, "match_count": 10},
+                {
+                    "query_embedding": query_embedding,
+                    "match_threshold": threshold,
+                    "match_count": 10,
+                    "p_instance_id": instance_id,
+                },
             ).execute()
             results = res2.data or []
         except Exception:
@@ -312,6 +408,7 @@ def find_elements_by_name(name: str, threshold: float = 0.78) -> list[dict]:
 def semantic_search_elements_in_entity(
     query_embedding: list[float],
     entity_type_id: int,
+    instance_id: str,
     threshold: float = 0.70,
     count: int = 5,
 ) -> list[dict]:
@@ -324,6 +421,7 @@ def semantic_search_elements_in_entity(
                 "target_ontology_id": entity_type_id,
                 "match_threshold": threshold,
                 "match_count": count,
+                "p_instance_id": instance_id,
             },
         ).execute()
         return res.data or []
@@ -345,13 +443,17 @@ def _deep_merge_fields(base: dict, incoming: dict) -> dict:
     return merged
 
 
-def merge_elements_by_name(name: str, similarity_threshold: float = 0.78) -> dict:
+def merge_elements_by_name(
+    name: str,
+    instance_id: str,
+    similarity_threshold: float = 0.78,
+) -> dict:
     """
     Highlander Pattern — there can be only one.
-    Finds all elements matching `name`, picks oldest as Survivor,
+    Finds all elements matching `name` within the instance, picks oldest as Survivor,
     deep-merges all fields, retargets relationships, deletes duplicates.
     """
-    candidates = find_elements_by_name(name, threshold=similarity_threshold)
+    candidates = find_elements_by_name(name, instance_id, threshold=similarity_threshold)
 
     if not candidates:
         return {"merged": False, "reason": f'No elements found matching "{name}".', "candidates": []}
@@ -430,25 +532,27 @@ def merge_elements_by_ids(id_survivor: int, id_to_delete: int) -> dict:
     }
 
 
-def find_duplicates_in_entity_type(entity_type_id: int, threshold: float = 0.82) -> list[dict]:
+def find_duplicates_in_entity_type(
+    entity_type_id: int,
+    instance_id: str,
+    threshold: float = 0.82,
+) -> list[dict]:
     """
-    Scan all elements of an entity type for likely duplicates.
-    Phase 1: Exact name match (case-insensitive) — always catches same-name clones.
+    Scan all elements of an entity type (within instance) for likely duplicates.
+    Phase 1: Exact name match (case-insensitive).
     Phase 2: Embedding similarity scan for near-matches above threshold.
     Returns a list of duplicate pairs: [{"a": el, "b": el, "similarity": float}]
-    Each pair appears only once (de-duplicated).
     """
     from collections import defaultdict
 
-    all_els = list_elements()
-    elements = [e for e in all_els if e.get("entity_type_id") == entity_type_id]
+    elements = list_elements(instance_id, entity_type_id)
     if len(elements) < 2:
         return []
 
     visited_pairs: set = set()
     groups: list[dict] = []
 
-    # ── Phase 1: Exact name duplicates (100% similarity) ──────────────────────
+    # Phase 1: Exact name duplicates
     name_groups: dict = defaultdict(list)
     for el in elements:
         key = el["name"].strip().lower()
@@ -462,10 +566,12 @@ def find_duplicates_in_entity_type(entity_type_id: int, threshold: float = 0.82)
                     visited_pairs.add(pair)
                     groups.append({"a": el_a, "b": el_b, "similarity": 1.0})
 
-    # ── Phase 2: Embedding similarity (near-match names) ─────────────────────
+    # Phase 2: Embedding similarity
     for el in elements:
         embedding = embed(el["name"])
-        matches = semantic_search_elements_in_entity(embedding, entity_type_id, threshold=threshold, count=10)
+        matches = semantic_search_elements_in_entity(
+            embedding, entity_type_id, instance_id, threshold=threshold, count=10
+        )
         matches = [m for m in matches if m.get("id") != el["id"] and m.get("similarity", 0) >= threshold]
         for match in matches:
             pair = tuple(sorted([el["id"], match["id"]]))
@@ -484,9 +590,14 @@ def find_duplicates_in_entity_type(entity_type_id: int, threshold: float = 0.82)
 
 # ── Element Relationships ──────────────────────────────────────────────────────
 
-def list_element_relationships() -> list[dict]:
+def list_element_relationships(instance_id: str) -> list[dict]:
     client = get_client()
-    res = client.table("element_relationships").select("*").execute()
+    res = (
+        client.table("element_relationships")
+        .select("*")
+        .eq("instance_id", instance_id)
+        .execute()
+    )
     return res.data or []
 
 
@@ -495,6 +606,7 @@ def create_element_relationship(
     to_element_id: int,
     relationship_type_id: int,
     description: str,
+    instance_id: str,
 ) -> dict:
     client = get_client()
     # Idempotency check: skip if this exact edge already exists
@@ -508,7 +620,7 @@ def create_element_relationship(
             .execute()
         )
         if existing.data:
-            return existing.data[0]  # already exists — return it, don't duplicate
+            return existing.data[0]
     except Exception:
         pass
 
@@ -520,6 +632,7 @@ def create_element_relationship(
                 "to_element_id": to_element_id,
                 "relationship_type_id": relationship_type_id,
                 "description": description,
+                "instance_id": instance_id,
             }
         )
         .execute()
@@ -532,9 +645,7 @@ def find_relationships_between(
     element_b_id: int,
     rel_type_id: Optional[int] = None,
 ) -> list[dict]:
-    """
-    Return all relationships between two elements in either direction.
-    """
+    """Return all relationships between two elements in either direction."""
     client = get_client()
     results = []
     for from_id, to_id in [(element_a_id, element_b_id), (element_b_id, element_a_id)]:
@@ -586,6 +697,7 @@ def invert_relationship(
     from_element_id: int,
     to_element_id: int,
     rel_type_id: Optional[int] = None,
+    instance_id: str = "",
 ) -> dict:
     """
     Find the relationship A→B, delete it, recreate it as B→A.
@@ -604,7 +716,6 @@ def invert_relationship(
     existing = res.data or []
 
     if not existing:
-        # Check if it's already inverted
         q2 = (
             client.table("element_relationships")
             .select("*")
@@ -625,16 +736,16 @@ def invert_relationship(
     old_rel = existing[0]
     original_desc = old_rel.get("description", "")
     used_rel_type_id = old_rel["relationship_type_id"]
+    rel_instance_id = old_rel.get("instance_id", instance_id)
 
-    # Delete the old relationship
     client.table("element_relationships").delete().eq("id", old_rel["id"]).execute()
 
-    # Recreate in opposite direction
     new_rel = create_element_relationship(
         to_element_id,
         from_element_id,
         used_rel_type_id,
         f"[Inverted] {original_desc}".strip(),
+        rel_instance_id,
     )
 
     return {"inverted": True, "old_rel": old_rel, "new_rel": new_rel}
@@ -642,12 +753,12 @@ def invert_relationship(
 
 # ── Graph helpers ──────────────────────────────────────────────────────────────
 
-def get_full_graph() -> dict:
+def get_full_graph(instance_id: str) -> dict:
     return {
-        "ontology_entities": list_entity_types(),
-        "ontology_relationships": list_relationship_types(),
-        "elements": list_elements(),
-        "element_relationships": list_element_relationships(),
+        "ontology_entities": list_entity_types(instance_id),
+        "ontology_relationships": list_relationship_types(instance_id),
+        "elements": list_elements(instance_id),
+        "element_relationships": list_element_relationships(instance_id),
     }
 
 

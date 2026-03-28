@@ -60,9 +60,10 @@ Before any INSERT, `brain.py` checks:
 
 ## Setup
 
-1. Run `schema.sql` in your Supabase SQL editor to create the 4 tables.
-2. Add the three secrets above in Replit Secrets.
-3. The Streamlit app starts automatically on port 5000.
+1. Run `schema.sql` in your Supabase SQL editor to create the 4 core tables.
+2. Run `schema_migration_instances.sql` in Supabase to add multi-instance support (adds `instances` table + `instance_id` FK to all 4 tables + updates the 3 RPC functions).
+3. Add the three secrets above in Replit Secrets.
+4. The Streamlit app starts automatically on port 5000.
 
 ## Workflow
 
@@ -100,11 +101,21 @@ This Ramen app lives alongside the existing pnpm monorepo workspace but is a sta
 
 ---
 
-## Recent Improvements (2026-03-27)
+## Recent Improvements (2026-03-28)
 
+- **Multi-instance architecture (COMPLETE)**: Full multi-tenancy — every DB function now scoped by `instance_id`; `instances` table + UUID FK on all 4 tables; new `schema_migration_instances.sql`
+- **Instance selector UI**: Dropdown + "Create KB" button at the top of app.py; switching instance resets all active state
+- **brain.py fully threaded**: `instance_id` threaded through every function: `_build_relevant_context`, `_detect_new_entity_types`, `_auto_ensure_entity_type`, `_auto_ensure_rel_type`, `_resolve_elements`, `_resolve_entity_type`, all handle_* handlers, `execute_query_plan`, `_smart_create_relationship`, `_auto_create_element_for_rel`, and `process_input`
 - **Multi-target relationships**: Elements can now have multiple PART_OF edges to different targets (e.g., Project belongs to 2026 AND 2027)
-- **Planner directive 4b**: Explicit rule forbidding multi-value field hacks (`additional_year`, `year_2`, etc.); forces relationship modeling instead
-- **Native graph navigation**: Replaced PyVis with streamlit-agraph for direct click-to-navigate (no iframe sandbox workarounds)
+- **Native graph navigation**: Replaced PyVis with streamlit-agraph for direct click-to-navigate
 - **Cross-type neighbor visibility**: Graph focus mode shows all connected elements, ignoring type filter
-- **Table selection fix**: Graph navigation no longer causes off-by-one element selection
-- **Ontology filtering**: New entity type multiselect in Ontology tab for easier large-ontology browsing
+
+## Database Schema (5 tables)
+
+- `instances` — knowledge base registry (id UUID, name, code 8-char, created_at)
+- `ontology_entities` — entity type registry (+ instance_id FK)
+- `ontology_relationships` — relationship type registry (+ instance_id FK)
+- `elements` — element records with flexible JSONB fields (+ instance_id FK)
+- `element_relationships` — links between element records (+ instance_id FK)
+
+Default instance: `id=00000000-0000-0000-0000-000000000001`, `code=default`

@@ -524,11 +524,11 @@ def _sort_actions(actions: list[dict]) -> list[dict]:
 
 # ── Context builder ────────────────────────────────────────────────────────────
 
-def _build_light_context() -> dict:
+def _build_light_context(instance_id: str) -> dict:
     """Static fallback: most-recently-created elements."""
-    entities = db.list_entity_types()
-    rel_types = db.list_relationship_types()
-    elements = db.list_elements()
+    entities = db.list_entity_types(instance_id)
+    rel_types = db.list_relationship_types(instance_id)
+    elements = db.list_elements(instance_id)
     return {
         "entity_type_names": [e["name"] for e in entities],
         "relationship_type_names": [r["name"] for r in rel_types],
@@ -537,7 +537,7 @@ def _build_light_context() -> dict:
     }
 
 
-def _build_relevant_context(user_text: str, focused_element_id: Optional[int] = None) -> dict:
+def _build_relevant_context(user_text: str, instance_id: str, focused_element_id: Optional[int] = None) -> dict:
     """
     Semantic pre-search context builder.
 
@@ -550,8 +550,8 @@ def _build_relevant_context(user_text: str, focused_element_id: Optional[int] = 
 
     Without a focused element falls back to semantic search + recency fill.
     """
-    entities = db.list_entity_types()
-    rel_types = db.list_relationship_types()
+    entities = db.list_entity_types(instance_id)
+    rel_types = db.list_relationship_types(instance_id)
     entity_type_names = [e["name"] for e in entities]
     rel_type_names = [r["name"] for r in rel_types]
     et_id_to_name = {e["id"]: e["name"] for e in entities}
@@ -562,7 +562,7 @@ def _build_relevant_context(user_text: str, focused_element_id: Optional[int] = 
     focused_element_type: Optional[str] = None
 
     # Fetch all elements once — used for neighborhood + recency fill
-    all_elements = db.list_elements()
+    all_elements = db.list_elements(instance_id)
     el_by_id = {el["id"]: el for el in all_elements}
 
     # ── Step 0: Inject focused element + its neighborhood first ────────────────
@@ -577,7 +577,7 @@ def _build_relevant_context(user_text: str, focused_element_id: Optional[int] = 
                     seen.add(focused_element_name)
 
                 # Direct neighbors (outbound + inbound)
-                all_rels = db.list_element_relationships()
+                all_rels = db.list_element_relationships(instance_id)
                 neighbor_ids: set[int] = set()
                 for r in all_rels:
                     if r.get("from_element_id") == focused_element_id:
@@ -614,14 +614,14 @@ def _build_relevant_context(user_text: str, focused_element_id: Optional[int] = 
     try:
         query_embedding = db.embed(user_text[:500])
         top_entity_types = db.semantic_search_entity_types(
-            query_embedding, threshold=0.25, count=3
+            query_embedding, instance_id, threshold=0.25, count=3
         )
         for et in top_entity_types:
             et_id = et.get("id")
             if not et_id:
                 continue
             matches = db.semantic_search_elements_in_entity(
-                query_embedding, et_id, threshold=0.20, count=7
+                query_embedding, et_id, instance_id, threshold=0.20, count=7
             )
             for m in matches:
                 name = m.get("name", "")
@@ -728,13 +728,13 @@ def parse_intent(user_text: str, light_context: dict, history: list[dict]) -> di
 
 # ── New-entity-type detection (for confirmation flow) ─────────────────────────
 
-def _detect_new_entity_types(actions: list[dict]) -> list[str]:
+def _detect_new_entity_types(actions: list[dict], instance_id: str) -> list[str]:
     """
     Return names of entity types in the action list that have no semantic
-    match (similarity < 0.50) among existing types.
+    match (similarity < 0.50) among existing types (within instance).
     Only triggers when there are already >= 2 entity types in the DB.
     """
-    existing = db.list_entity_types()
+    existing = db.list_entity_types(instance_id)
     if len(existing) < 2:
         # Empty or very small graph → auto-create everything, no confirmation
         return []
@@ -753,7 +753,7 @@ def _detect_new_entity_types(actions: list[dict]) -> list[str]:
 
         # Semantic check
         embedding = db.embed(db._entity_embed_text(name, ""))
-        matches = db.semantic_search_entity_types(embedding, threshold=0.50, count=1)
+        matches = db.semantic_search_entity_types(embedding, instance_id, threshold=0.50, count=1)
         sim = matches[0].get("similarity", 0.0) if matches else 0.0
         if sim < 0.50:
             new_types.append(name)
@@ -782,15 +782,16 @@ def _infer_description(name: str, context: str = "") -> str:
 def _auto_ensure_entity_type(
     name: str,
     cache: dict[str, int],
+    instance_id: str,
     context: str = "",
 ) -> tuple[int, bool, str]:
     """Returns (entity_type_id, was_created, display_name)."""
-    eid = _resolve_entity_type(name, cache)
+    eid = _resolve_entity_type(name, cache, instance_id)
     if eid is not None:
         return eid, False, name
 
     embedding = db.embed(db._entity_embed_text(name, ""))
-    matches = db.semantic_search_entity_types(embedding, threshold=0.70, count=1)
+    matches = db.semantic_search_entity_types(embedding, instance_id, threshold=0.70, count=1)
     if matches and isinstance(matches[0], dict):
         sim = matches[0].get("similarity", 0.0)
         if sim >= 0.72:
@@ -800,7 +801,7 @@ def _auto_ensure_entity_type(
             return eid, False, existing.get("name", name)
 
     description = _infer_description(name, context)
-    entity = db.create_entity_type(name, description)
+    entity = db.create_entity_type(name, description, instance_id)
     eid = entity.get("id")
     cache[name.lower()] = eid
     return eid, True, name
@@ -810,9 +811,10 @@ def _auto_ensure_rel_type(
     name: str,
     from_type_id: int,
     to_type_id: int,
+    instance_id: str,
 ) -> tuple[int, bool]:
     """Returns (rel_type_id, was_created)."""
-    rel_types = db.list_relationship_types()
+    rel_types = db.list_relationship_types(instance_id)
     rel_map = {r["name"].lower(): r for r in rel_types}
 
     if name.lower() in rel_map:
@@ -825,7 +827,7 @@ def _auto_ensure_rel_type(
             return robj["id"], False
 
     description = _infer_description(name, "A relationship type in a business knowledge graph.")
-    rel = db.create_relationship_type(name.upper(), description, from_type_id, to_type_id)
+    rel = db.create_relationship_type(name.upper(), description, from_type_id, to_type_id, instance_id)
     return rel.get("id"), True
 
 
@@ -833,12 +835,13 @@ def _auto_ensure_rel_type(
 
 def _resolve_elements(
     name: str,
+    instance_id: str,
     threshold: float = 0.70,
     entity_type_id: Optional[int] = None,
 ) -> list[dict]:
     if not name:
         return []
-    results = db.find_elements_by_name(name, threshold=threshold)
+    results = db.find_elements_by_name(name, instance_id, threshold=threshold)
 
     # Prefer exact-name matches so "2026" never resolves to "Training Session March 2026"
     exact = [r for r in results if r.get("name", "").lower() == name.lower()]
@@ -857,7 +860,7 @@ def _resolve_elements(
     return results
 
 
-def _resolve_entity_type(name: str, cache: dict[str, int]) -> Optional[int]:
+def _resolve_entity_type(name: str, cache: dict[str, int], instance_id: str) -> Optional[int]:
     if not name:
         return None
     if name.lower() in cache:
@@ -866,7 +869,7 @@ def _resolve_entity_type(name: str, cache: dict[str, int]) -> Optional[int]:
         if name.lower() in key or key in name.lower():
             return eid
     embedding = db.embed(name)
-    matches = db.semantic_search_entity_types(embedding, threshold=0.65, count=1)
+    matches = db.semantic_search_entity_types(embedding, instance_id, threshold=0.65, count=1)
     if matches and isinstance(matches[0], dict):
         return matches[0].get("id")
     return None
@@ -916,12 +919,12 @@ The description MUST:
 Return ONLY JSON: { "description": "<paragraph>" }"""
 
 
-def handle_update_entity_type_description(entity_type_name: str) -> str:
+def handle_update_entity_type_description(entity_type_name: str, instance_id: str) -> str:
     """
     Scan all elements of an entity type and use the LLM to synthesise an
     enriched semantic description, then persist it back to the ontology.
     """
-    entity_types = db.list_entity_types()
+    entity_types = db.list_entity_types(instance_id)
     et_obj = None
     for et in entity_types:
         if et["name"].lower() == entity_type_name.lower():
@@ -936,7 +939,7 @@ def handle_update_entity_type_description(entity_type_name: str) -> str:
         known = [e["name"] for e in entity_types]
         return f"❌ Could not find entity type **\"{entity_type_name}\"**. Known: {known}"
 
-    all_els = db.list_elements()
+    all_els = db.list_elements(instance_id)
     elements = [e for e in all_els if e.get("entity_type_id") == et_obj["id"]]
     if not elements:
         return (
@@ -944,9 +947,9 @@ def handle_update_entity_type_description(entity_type_name: str) -> str:
             f"— description unchanged. Add some elements first."
         )
 
-    all_rels = db.list_element_relationships()
+    all_rels = db.list_element_relationships(instance_id)
     el_id_to_name = {e["id"]: e["name"] for e in all_els}
-    rel_type_map = {rt["id"]: rt["name"] for rt in db.list_relationship_types()}
+    rel_type_map = {rt["id"]: rt["name"] for rt in db.list_relationship_types(instance_id)}
 
     summaries = []
     for el in elements[:40]:  # cap at 40 to keep prompt manageable
@@ -1022,22 +1025,22 @@ def _infer_field_type(value: Any) -> str:
 
 # ── Priority handlers ──────────────────────────────────────────────────────────
 
-def handle_invert_relationship(from_name: str, to_name: str, rel_type_name: str) -> str:
-    all_from = _resolve_elements(from_name)
-    all_to = _resolve_elements(to_name)
+def handle_invert_relationship(from_name: str, to_name: str, rel_type_name: str, instance_id: str) -> str:
+    all_from = _resolve_elements(from_name, instance_id)
+    all_to = _resolve_elements(to_name, instance_id)
     if not all_from:
         return f"❌ Could not find any element matching **\"{from_name}\"**."
     if not all_to:
         return f"❌ Could not find any element matching **\"{to_name}\"**."
 
-    rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types()}
+    rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types(instance_id)}
     rel_type_id = rel_map.get(rel_type_name.lower()) if rel_type_name else None
 
     parts = []
     found_any = False
     for el_a in all_from:
         for el_b in all_to:
-            r = db.invert_relationship(el_a["id"], el_b["id"], rel_type_id)
+            r = db.invert_relationship(el_a["id"], el_b["id"], rel_type_id, instance_id)
             if r.get("inverted"):
                 found_any = True
                 parts.append(
@@ -1045,7 +1048,7 @@ def handle_invert_relationship(from_name: str, to_name: str, rel_type_name: str)
                     f"**\"{el_b['name']}\" → \"{el_a['name']}\"**"
                 )
             else:
-                r2 = db.invert_relationship(el_b["id"], el_a["id"], rel_type_id)
+                r2 = db.invert_relationship(el_b["id"], el_a["id"], rel_type_id, instance_id)
                 if r2.get("inverted"):
                     found_any = True
                     parts.append(
@@ -1058,12 +1061,12 @@ def handle_invert_relationship(from_name: str, to_name: str, rel_type_name: str)
     return "\n".join(parts)
 
 
-def handle_delete_element(name: str, entity_type_hint: str = "") -> str:
-    candidates = _resolve_elements(name)
+def handle_delete_element(name: str, instance_id: str, entity_type_hint: str = "") -> str:
+    candidates = _resolve_elements(name, instance_id)
     if not candidates:
         return f"❌ No element found matching **\"{name}\"**."
     if entity_type_hint:
-        entity_map = {e["name"].lower(): e["id"] for e in db.list_entity_types()}
+        entity_map = {e["name"].lower(): e["id"] for e in db.list_entity_types(instance_id)}
         type_id = entity_map.get(entity_type_hint.lower())
         if type_id:
             typed = [c for c in candidates if c["entity_type_id"] == type_id]
@@ -1086,15 +1089,15 @@ def handle_delete_element(name: str, entity_type_hint: str = "") -> str:
     )
 
 
-def handle_delete_relationship(from_name: str, to_name: str, rel_type_name: str) -> str:
-    all_from = _resolve_elements(from_name)
-    all_to = _resolve_elements(to_name)
+def handle_delete_relationship(from_name: str, to_name: str, rel_type_name: str, instance_id: str) -> str:
+    all_from = _resolve_elements(from_name, instance_id)
+    all_to = _resolve_elements(to_name, instance_id)
     if not all_from:
         return f"❌ Could not find any element matching **\"{from_name}\"**."
     if not all_to:
         return f"❌ Could not find any element matching **\"{to_name}\"**."
 
-    rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types()}
+    rel_map = {r["name"].lower(): r["id"] for r in db.list_relationship_types(instance_id)}
     rel_type_id = rel_map.get(rel_type_name.lower()) if rel_type_name else None
 
     total_deleted = 0
@@ -1114,8 +1117,8 @@ def handle_delete_relationship(from_name: str, to_name: str, rel_type_name: str)
     )
 
 
-def handle_merge_elements(name: str) -> str:
-    result = db.merge_elements_by_name(name)
+def handle_merge_elements(name: str, instance_id: str) -> str:
+    result = db.merge_elements_by_name(name, instance_id)
     if not result["merged"]:
         candidates = result.get("candidates", [])
         reason = result.get("reason", "")
@@ -1131,9 +1134,9 @@ def handle_merge_elements(name: str) -> str:
     )
 
 
-def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
-    ca = _resolve_elements(element_a_name)
-    cb = _resolve_elements(element_b_name)
+def handle_link_same_as(element_a_name: str, element_b_name: str, instance_id: str) -> str:
+    ca = _resolve_elements(element_a_name, instance_id)
+    cb = _resolve_elements(element_b_name, instance_id)
     if not ca:
         return f"❌ Could not find element **\"{element_a_name}\"**."
     if not cb:
@@ -1154,9 +1157,9 @@ def handle_link_same_as(element_a_name: str, element_b_name: str) -> str:
     )
 
 
-def handle_find_duplicates(entity_type: str) -> str:
+def handle_find_duplicates(entity_type: str, instance_id: str) -> str:
     """Scan an entity type for likely duplicate elements using embedding similarity."""
-    entity_types = db.list_entity_types()
+    entity_types = db.list_entity_types(instance_id)
     et_obj = None
     for et in entity_types:
         if et["name"].lower() == entity_type.lower():
@@ -1171,10 +1174,10 @@ def handle_find_duplicates(entity_type: str) -> str:
         return f"❌ Could not find entity type **\"{entity_type}\"**. Known types: {[e['name'] for e in entity_types]}"
 
     print(f"[FIND_DUPLICATES] Scanning {et_obj['name']} (id={et_obj['id']})…", flush=True)
-    pairs = db.find_duplicates_in_entity_type(et_obj["id"], threshold=0.82)
+    pairs = db.find_duplicates_in_entity_type(et_obj["id"], instance_id, threshold=0.82)
 
     if not pairs:
-        all_els = [e for e in db.list_elements() if e.get("entity_type_id") == et_obj["id"]]
+        all_els = [e for e in db.list_elements(instance_id) if e.get("entity_type_id") == et_obj["id"]]
         return (
             f"✅ No duplicates found among the **{len(all_els)} {et_obj['name']}** element(s) "
             f"(similarity threshold: 82%)."
@@ -1221,6 +1224,7 @@ def _connection_count(el_id: int, all_rels: list[dict]) -> int:
 def handle_merge_two_elements(
     element_a_name: str,
     element_b_name: str,
+    instance_id: str,
     prefer_connected: bool = True,
 ) -> str:
     """
@@ -1232,8 +1236,8 @@ def handle_merge_two_elements(
       (union merge — never overwrites survivor's data).
     """
     same_name = element_a_name.strip().lower() == element_b_name.strip().lower()
-    ca = _resolve_elements(element_a_name)
-    cb = _resolve_elements(element_b_name)
+    ca = _resolve_elements(element_a_name, instance_id)
+    cb = _resolve_elements(element_b_name, instance_id)
 
     if not ca:
         return f"❌ Could not find **\"{element_a_name}\"**."
@@ -1256,7 +1260,7 @@ def handle_merge_two_elements(
 
     # ── Choose survivor by connection count ───────────────────────────────────
     if prefer_connected:
-        all_rels = db.list_element_relationships()
+        all_rels = db.list_element_relationships(instance_id)
         a_conn = _connection_count(el_a["id"], all_rels)
         b_conn = _connection_count(el_b["id"], all_rels)
         if b_conn > a_conn:
@@ -1278,7 +1282,7 @@ def handle_merge_two_elements(
 
     conn_note = ""
     if prefer_connected:
-        a_c = _connection_count(survivor_id, db.list_element_relationships())
+        a_c = _connection_count(survivor_id, db.list_element_relationships(instance_id))
         conn_note = f" (kept as survivor: {a_c} connection(s))"
 
     return (
@@ -1290,9 +1294,9 @@ def handle_merge_two_elements(
 
 # ── Element reconciliation ─────────────────────────────────────────────────────
 
-def reconcile_element_semantic(name: str, entity_type_id: int) -> dict:
+def reconcile_element_semantic(name: str, entity_type_id: int, instance_id: str) -> dict:
     embedding = db.embed(name)
-    matches = db.semantic_search_elements_in_entity(embedding, entity_type_id, threshold=0.70, count=5)
+    matches = db.semantic_search_elements_in_entity(embedding, entity_type_id, instance_id, threshold=0.70, count=5)
     if not matches:
         return {"verdict": "new", "match": None, "similarity": 0.0}
     best = matches[0] if isinstance(matches[0], dict) else {}
@@ -1354,11 +1358,11 @@ def compute_update_delta(
 
 # ── Structured query plan executor ────────────────────────────────────────────
 
-def execute_query_plan(plan: list[dict], question: str) -> str:
-    all_elements = db.list_elements()
-    all_entity_types = {e["id"]: e["name"] for e in db.list_entity_types()}
+def execute_query_plan(plan: list[dict], question: str, instance_id: str) -> str:
+    all_elements = db.list_elements(instance_id)
+    all_entity_types = {e["id"]: e["name"] for e in db.list_entity_types(instance_id)}
     # Pre-load relationships once (needed for TRAVERSE_RELATIONSHIPS)
-    all_rels = db.list_element_relationships()
+    all_rels = db.list_element_relationships(instance_id)
     el_id_map = {e["id"]: e for e in all_elements}
     result_set: list[dict] = list(all_elements)
     calc_result: Any = None
@@ -1439,7 +1443,7 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
             # Resolve optional relationship type filter to an ID
             rel_type_id_filter: Optional[int] = None
             if rel_type_filter:
-                for rt in db.list_relationship_types():
+                for rt in db.list_relationship_types(instance_id):
                     if rt["name"].lower() == rel_type_filter:
                         rel_type_id_filter = rt["id"]
                         break
@@ -1477,7 +1481,7 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
             rel_type_filter = (step.get("relationship_type") or "").lower()
 
             # Resolve anchor element(s) by name
-            anchor_candidates = _resolve_elements(anchor_name, threshold=0.70) if anchor_name else []
+            anchor_candidates = _resolve_elements(anchor_name, instance_id, threshold=0.70) if anchor_name else []
             if not anchor_candidates:
                 # Can't resolve anchor — log and leave result_set unchanged
                 print(f"[FILTER_UNCONNECTED] Could not resolve anchor '{anchor_name}' — skipping filter", flush=True)
@@ -1487,7 +1491,7 @@ def execute_query_plan(plan: list[dict], question: str) -> str:
                 # Resolve optional relationship type filter
                 rt_id_filter: Optional[int] = None
                 if rel_type_filter:
-                    for rt in db.list_relationship_types():
+                    for rt in db.list_relationship_types(instance_id):
                         if rt["name"].lower() == rel_type_filter:
                             rt_id_filter = rt["id"]
                             break
@@ -1647,6 +1651,7 @@ def _smart_create_relationship(
 def _auto_create_element_for_rel(
     name: str,
     cache: dict[str, int],
+    instance_id: str,
 ) -> Optional[dict]:
     """
     If an element referenced in a relationship doesn't exist in the DB,
@@ -1656,9 +1661,9 @@ def _auto_create_element_for_rel(
     # Infer a reasonable entity type from the name (LLM or heuristic)
     guess_type = "Entity"  # generic fallback
     entity_type_id, _, resolved_type_name = _auto_ensure_entity_type(
-        guess_type, cache, context=f"Auto-created for element: '{name}'."
+        guess_type, cache, instance_id, context=f"Auto-created for element: '{name}'."
     )
-    element = db.create_element(name, entity_type_id, {})
+    element = db.create_element(name, entity_type_id, {}, instance_id)
     return element if element else None
 
 
@@ -1666,6 +1671,7 @@ def _auto_create_element_for_rel(
 
 def process_input(
     user_text: str,
+    instance_id: str,
     chat_history: Optional[list[dict]] = None,
     confirmed: bool = False,
     pending_actions: Optional[list[dict]] = None,
@@ -1685,7 +1691,7 @@ def process_input(
     if confirmed and pending_actions:
         actions = list(pending_actions)
     else:
-        light_ctx = _build_relevant_context(user_text, focused_element_id=focused_element_id)
+        light_ctx = _build_relevant_context(user_text, instance_id, focused_element_id=focused_element_id)
         try:
             plan = parse_intent(user_text, light_ctx, history)
         except Exception as e:
@@ -1699,7 +1705,7 @@ def process_input(
 
         # ── Confirmation check for truly new entity types ──────────────────────
         if not confirmed:
-            new_type_names = _detect_new_entity_types(actions)
+            new_type_names = _detect_new_entity_types(actions, instance_id)
             if new_type_names:
                 count = len(new_type_names)
                 plural = "s" if count > 1 else ""
@@ -1732,7 +1738,7 @@ def process_input(
     messages: list[str] = []
 
     entity_type_cache: dict[str, int] = {
-        e["name"].lower(): e["id"] for e in db.list_entity_types()
+        e["name"].lower(): e["id"] for e in db.list_entity_types(instance_id)
     }
 
     # Within-batch element cache: key=(name.lower(), entity_type_id) → element dict
@@ -1751,12 +1757,14 @@ def process_input(
                 action.get("from_element", ""),
                 action.get("to_element", ""),
                 action.get("relationship_type", ""),
+                instance_id,
             ))
 
         elif atype == "delete_element":
             result["mode"] = "delete"
             messages.append(handle_delete_element(
                 action.get("name", ""),
+                instance_id,
                 action.get("entity_type", ""),
             ))
 
@@ -1766,28 +1774,31 @@ def process_input(
                 action.get("from_element", ""),
                 action.get("to_element", ""),
                 action.get("relationship_type", ""),
+                instance_id,
             ))
 
         elif atype == "merge_elements":
             result["mode"] = "merge"
-            messages.append(handle_merge_elements(action.get("name", "")))
+            messages.append(handle_merge_elements(action.get("name", ""), instance_id))
 
         elif atype == "merge_two_elements":
             result["mode"] = "merge"
             messages.append(handle_merge_two_elements(
                 action.get("element_a", ""),
                 action.get("element_b", ""),
+                instance_id,
             ))
 
         elif atype == "find_duplicates":
             result["mode"] = "query"
-            messages.append(handle_find_duplicates(action.get("entity_type", "")))
+            messages.append(handle_find_duplicates(action.get("entity_type", ""), instance_id))
 
         elif atype == "link_same_as":
             result["mode"] = "same_as"
             messages.append(handle_link_same_as(
                 action.get("element_a", ""),
                 action.get("element_b", ""),
+                instance_id,
             ))
 
         # ── Query ──────────────────────────────────────────────────────────────
@@ -1798,13 +1809,13 @@ def process_input(
 
             def _full_slice() -> dict:
                 """Build a complete, relationship-aware data slice for the LLM."""
-                all_els = db.list_elements()
-                all_rts = db.list_relationship_types()
-                all_raw_rels = db.list_element_relationships()
+                all_els = db.list_elements(instance_id)
+                all_rts = db.list_relationship_types(instance_id)
+                all_raw_rels = db.list_element_relationships(instance_id)
                 el_name_map = {e["id"]: e["name"] for e in all_els}
                 rt_name_map = {r["id"]: r["name"] for r in all_rts}
                 return {
-                    "entity_types": db.list_entity_types(),
+                    "entity_types": db.list_entity_types(instance_id),
                     "relationship_types": all_rts,
                     "elements": all_els,
                     "relationships": [
@@ -1818,7 +1829,7 @@ def process_input(
                 }
 
             if plan_steps:
-                answer = execute_query_plan(plan_steps, question)
+                answer = execute_query_plan(plan_steps, question, instance_id)
                 # If the structured plan found nothing, fall through to LLM
                 if "No matching elements" in answer:
                     print("[QUERY] plan returned empty — falling back to LLM", flush=True)
@@ -1840,7 +1851,7 @@ def process_input(
         # ── Update Entity Type Description (ontology expansion) ────────────────
         elif atype == "update_entity_type_description":
             result["mode"] = "ontology"
-            msg = handle_update_entity_type_description(action.get("entity_type", ""))
+            msg = handle_update_entity_type_description(action.get("entity_type", ""), instance_id)
             messages.append(msg)
 
         # ── Create Entity Type ─────────────────────────────────────────────────
@@ -1848,7 +1859,7 @@ def process_input(
             name = action.get("name", "")
             description = action.get("description", "") or _infer_description(name)
             entity_type_id, was_created, resolved_name = _auto_ensure_entity_type(
-                name, entity_type_cache, context=description
+                name, entity_type_cache, instance_id, context=description
             )
             if was_created:
                 messages.append(
@@ -1864,9 +1875,9 @@ def process_input(
             name = action.get("name", "")
             from_et = action.get("from_entity_type", "")
             to_et = action.get("to_entity_type", "")
-            from_type_id, _, _ = _auto_ensure_entity_type(from_et, entity_type_cache)
-            to_type_id, _, _ = _auto_ensure_entity_type(to_et, entity_type_cache)
-            rel_id, was_created = _auto_ensure_rel_type(name, from_type_id, to_type_id)
+            from_type_id, _, _ = _auto_ensure_entity_type(from_et, entity_type_cache, instance_id)
+            to_type_id, _, _ = _auto_ensure_entity_type(to_et, entity_type_cache, instance_id)
+            rel_id, was_created = _auto_ensure_rel_type(name, from_type_id, to_type_id, instance_id)
             if was_created:
                 messages.append(
                     f"📋 **Registered new relationship type \"{name.upper()}\"** "
@@ -1882,7 +1893,7 @@ def process_input(
             raw_fields = action.get("fields", {})
 
             entity_type_id, type_was_created, resolved_type_name = _auto_ensure_entity_type(
-                entity_type_name, entity_type_cache,
+                entity_type_name, entity_type_cache, instance_id,
                 context=f"Used for element: '{element_name}'."
             )
             type_note = ""
@@ -1908,7 +1919,7 @@ def process_input(
                 )
                 result["mode"] = "update"
             else:
-                check = reconcile_element_semantic(element_name, entity_type_id)
+                check = reconcile_element_semantic(element_name, entity_type_id, instance_id)
 
                 if check["verdict"] == "update":
                     result["mode"] = "update"
@@ -1938,7 +1949,7 @@ def process_input(
                 else:
                     result["mode"] = "create"
                     enriched_fields = enrich_fields(raw_fields, element_name, resolved_type_name)
-                    new_el = db.create_element(element_name, entity_type_id, enriched_fields)
+                    new_el = db.create_element(element_name, entity_type_id, enriched_fields, instance_id)
                     if new_el and isinstance(new_el, dict):
                         _created_this_batch[_batch_key] = new_el
 
@@ -1970,9 +1981,9 @@ def process_input(
             update_fields_raw = action.get("update_fields", {})
 
             entity_type_id, _, resolved_type = _auto_ensure_entity_type(
-                entity_type_name, entity_type_cache
+                entity_type_name, entity_type_cache, instance_id
             )
-            all_els = db.list_elements(entity_type_id)
+            all_els = [e for e in db.list_elements(instance_id) if e.get("entity_type_id") == entity_type_id]
 
             def _matches_set_filters(el: dict, filt: dict) -> bool:
                 if not filt:
@@ -2093,8 +2104,8 @@ def process_input(
             # Optional entity type hints for disambiguation
             _from_et_name = action.get("from_entity_type", "")
             _to_et_name   = action.get("to_entity_type", "")
-            _from_et_id = _resolve_entity_type(_from_et_name, entity_type_cache) if _from_et_name else None
-            _to_et_id   = _resolve_entity_type(_to_et_name,   entity_type_cache) if _to_et_name   else None
+            _from_et_id = _resolve_entity_type(_from_et_name, entity_type_cache, instance_id) if _from_et_name else None
+            _to_et_id   = _resolve_entity_type(_to_et_name,   entity_type_cache, instance_id) if _to_et_name   else None
 
             # Also check batch cache for elements created earlier in this batch
             _batch_from = _created_this_batch.get((from_name.lower(), _from_et_id))
@@ -2102,16 +2113,16 @@ def process_input(
 
             from_candidates = (
                 [_batch_from] if _batch_from
-                else _resolve_elements(from_name, entity_type_id=_from_et_id)
+                else _resolve_elements(from_name, instance_id, entity_type_id=_from_et_id)
             )
             to_candidates = (
                 [_batch_to] if _batch_to
-                else _resolve_elements(to_name, entity_type_id=_to_et_id)
+                else _resolve_elements(to_name, instance_id, entity_type_id=_to_et_id)
             )
 
             # Auto-create missing elements rather than silently failing
             if not from_candidates:
-                auto_el = _auto_create_element_for_rel(from_name, entity_type_cache)
+                auto_el = _auto_create_element_for_rel(from_name, entity_type_cache, instance_id)
                 if auto_el:
                     from_candidates = [auto_el]
                     messages.append(
@@ -2126,7 +2137,7 @@ def process_input(
                     continue
 
             if not to_candidates:
-                auto_el = _auto_create_element_for_rel(to_name, entity_type_cache)
+                auto_el = _auto_create_element_for_rel(to_name, entity_type_cache, instance_id)
                 if auto_el:
                     to_candidates = [auto_el]
                     messages.append(
@@ -2147,6 +2158,7 @@ def process_input(
                 rel_type_name,
                 _temp_from.get("entity_type_id", 1),
                 _temp_to.get("entity_type_id", 1),
+                instance_id,
             )
             rel_note = (
                 f"📋 Registered new relationship type **\"{rel_type_name.upper()}\"**.\n"
@@ -2157,7 +2169,7 @@ def process_input(
             # When multiple elements share the same name (duplicates), prefer the one
             # that is NOT already connected to the target — avoid re-creating an
             # existing relationship on the wrong (already-linked) copy.
-            _existing_rels = db.list_element_relationships()
+            _existing_rels = db.list_element_relationships(instance_id)
             _to_ids = {el["id"] for el in to_candidates}
 
             def _already_linked(from_id: int) -> bool:
@@ -2220,9 +2232,9 @@ def process_input(
                 continue
 
             src_type_id, _, resolved_src_type = _auto_ensure_entity_type(
-                src_entity_type, entity_type_cache
+                src_entity_type, entity_type_cache, instance_id
             )
-            all_src_els = db.list_elements(src_type_id)
+            all_src_els = [e for e in db.list_elements(instance_id) if e.get("entity_type_id") == src_type_id]
 
             # Filter by field values (reuse helper defined in update_set block)
             def _matches_rel_filters(el: dict, filt: dict) -> bool:
@@ -2288,9 +2300,9 @@ def process_input(
                 continue
 
             # Resolve target element
-            target_candidates = _resolve_elements(target_name)
+            target_candidates = _resolve_elements(target_name, instance_id)
             if not target_candidates:
-                target_el = _auto_create_element_for_rel(target_name, entity_type_cache)
+                target_el = _auto_create_element_for_rel(target_name, entity_type_cache, instance_id)
                 if not target_el:
                     messages.append(
                         f"⚠️ Target element **\"{target_name}\"** not found and could not be auto-created."
@@ -2305,6 +2317,7 @@ def process_input(
                 rel_type_name,
                 _temp_src.get("entity_type_id", 1),
                 target_el.get("entity_type_id", 1),
+                instance_id,
             )
             if rel_was_created:
                 messages.append(
@@ -2312,7 +2325,7 @@ def process_input(
                 )
 
             # Load all existing rels once for deduplication
-            _all_rels_set = db.list_element_relationships()
+            _all_rels_set = db.list_element_relationships(instance_id)
             _target_id = target_el["id"]
             _already_linked_ids = {
                 r["from_element_id"]
@@ -2362,13 +2375,13 @@ def process_input(
         is_question = any(sig in user_text.lower() for sig in _question_signals)
         if is_question:
             def _full_slice_fallback() -> dict:
-                all_els = db.list_elements()
-                all_rts = db.list_relationship_types()
-                all_raw_rels = db.list_element_relationships()
+                all_els = db.list_elements(instance_id)
+                all_rts = db.list_relationship_types(instance_id)
+                all_raw_rels = db.list_element_relationships(instance_id)
                 el_name_map_fb = {e["id"]: e["name"] for e in all_els}
                 rt_name_map_fb = {r["id"]: r["name"] for r in all_rts}
                 return {
-                    "entity_types": db.list_entity_types(),
+                    "entity_types": db.list_entity_types(instance_id),
                     "relationship_types": all_rts,
                     "elements": all_els,
                     "relationships": [

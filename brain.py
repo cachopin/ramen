@@ -180,7 +180,7 @@ Emergent Schema and Inference-First principles.
 
    WHO   → the subject entity (person, company, team, product…). ALWAYS create
             this as a root element FIRST — even if the user didn't say "create".
-   WHEN  → the time period. If WHO + WHEN, apply the Period Record pattern (→ Dir 15).
+   WHEN  → the time period(s). One Period Record PER distinct time period mentioned.
    WHAT  → the activity, metric, achievement, or output.
    WHERE → the organisation, location, or context entity.
    (WHY  → reason or cause — usually a field, not a node.)
@@ -188,24 +188,45 @@ Emergent Schema and Inference-First principles.
    CRITICAL RULE — the WHO entity must exist BEFORE any Period Record is created.
    The Period Record is a child of WHO; you cannot have the child without the parent.
 
-   ══ EXAMPLE: "The story begins in 1996 with Ronaldo Nazário at FC Barcelona" ══
+   MULTIPLE PERIODS IN ONE MESSAGE — create ALL of them:
+   If the message mentions N time periods for the same WHO, emit N Period Records.
+   Do NOT skip a period just because it lacks explicit stats — a move or event alone
+   is enough to warrant a Period Record (with just the period field + club link).
+
+   ══ EXAMPLE: "CR7 arrived at Real Madrid in 2009. His 2011 performance: 60 goals in 55 matches" ══
    5W decomposition:
-     WHO   → Ronaldo Nazário (Player)
-     WHEN  → 1996/97 season
-     WHERE → FC Barcelona (Club)
-   Output order (MANDATORY):
-     1. create_entity_type "Player"           ← WHO's type
-     2. create_element "Ronaldo Nazário"      ← WHO (root entity, CREATED FIRST)
+     WHO   → Cristiano Ronaldo (Player)   ← use formal name; "CR7" is the nickname
+     WHEN  → 2009/10 (club move, no stats) AND 2011/12 (stats: goals=60, appearances=55)
+     WHERE → Real Madrid (Club)
+   Output order (MANDATORY — two Period Records):
+     1. create_entity_type "Player"
+     2. create_element "Cristiano Ronaldo"   fields: nickname="CR7"
      3. create_entity_type "Season Performance"
-     4. create_element "Ronaldo Nazário 1996/97"  ← Period Record for WHO × WHEN
-     5. create_element "FC Barcelona"
-     6. create_element_relationship  Ronaldo Nazário → Ronaldo Nazário 1996/97  HAS_PERFORMANCE
-     7. create_element_relationship  Ronaldo Nazário 1996/97 → FC Barcelona     PLAYED_FOR
+     4. create_element "Cristiano Ronaldo 2009/10"   fields: season=2009/10   ← NO STATS, still created
+     5. create_element "Cristiano Ronaldo 2011/12"   fields: season=2011/12, goals=60, appearances=55
+     6. create_element "Real Madrid"
+     7. create_element_relationship  Cristiano Ronaldo → Cristiano Ronaldo 2009/10  HAS_PERFORMANCE
+     8. create_element_relationship  Cristiano Ronaldo 2009/10 → Real Madrid        PLAYED_FOR
+     9. create_element_relationship  Cristiano Ronaldo → Cristiano Ronaldo 2011/12  HAS_PERFORMANCE
+    10. create_element_relationship  Cristiano Ronaldo 2011/12 → Real Madrid        PLAYED_FOR
+
+   ALIAS / NICKNAME RESOLUTION — same person, different names in one message:
+   When the same person is referred to by different names in one message
+   (e.g. "CR7" and "Cristiano Ronaldo", "Pelé" and "Edson Arantes do Nascimento"):
+   • Identify these as ONE WHO entity.
+   • Use the most formal/full name as the element name.
+   • Store the nickname/alias as a `nickname` or `also_known_as` field — NOT as a
+     separate element to look up or merge.
+   • NEVER emit a merge or find action for an alias that doesn't exist in the KB yet.
 
    ✗ WRONG — jumping straight to Period Record without the WHO parent:
      1. create_element "Ronaldo Nazário 1996/97"   ← parent doesn't exist yet
      2. create_element "FC Barcelona"
      (Ronaldo Nazário (Player) never created — all links dangle or fail)
+
+   ✗ WRONG — skipping the no-stats period:
+     Only creates 2011/12 record, ignores "arrived in 2009" entirely
+     (The 2009/10 Period Record — even with no stats — must still be created)
 
 3. DEEP RELATIONSHIP INFERENCE — USE SPECIFIC VERBS
    - Analyze the verb and emit the most specific directional relationship type:

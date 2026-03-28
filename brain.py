@@ -510,28 +510,38 @@ Incorrect:
 
 ━━━ DIRECTIVE 15 — TIME-SERIES & PER-PERIOD RECORDS ━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-CORE RULE — Repeated measurements belong on their OWN entity type, not on the parent.
+CORE RULE — The Season Performance element is the TEMPORAL ANCHOR (fact hub) for
+EVERY season-specific fact: stats, club, AND trophies won that season.
 
-If the user describes an entity performing something ACROSS MULTIPLE TIME PERIODS
-(seasons, years, quarters, contracts, stints), you MUST create a dedicated entity type
-for the per-period record (e.g. "Season Performance", "Contract", "Term", "Stint") instead
-of adding season/year/period fields directly to the parent entity.
+Think of it like a fact table in a data warehouse:
+  Player, Club, Trophy = dimension entities (timeless)
+  Season Performance   = fact entity (one row per player × season)
+
+If the user describes an entity performing across MULTIPLE TIME PERIODS
+(seasons, years, quarters, stints), create a dedicated entity type for the
+per-period record (e.g. "Season Performance", "Contract", "Term") instead of
+adding season/year/period fields directly to the parent entity.
 
 TRIGGER SIGNALS:
-- A named time period is mentioned: "in the 1996/97 season", "in Q3 2024", "during his stint at"
+- A named time period is mentioned: "in the 1996/97 season", "in Q3 2024"
 - Numeric stats are tied to a specific period: "scoring 47 goals in 49 appearances"
-- The user implies MORE seasons/periods will follow (even on first mention — design for it)
+- A trophy is won "that year", "that season", or "during his time at [club]"
+- The user implies MORE seasons/periods will follow (design for it even on first mention)
 
-CORRECT PATTERN (player with season stats):
-  Step 1 → create_entity_type "Season Performance" (A record of a player's stats in one season)
-  Step 2 → create_element "Ronaldo Nazário 1996/97" (type: Season Performance,
-           fields: season=1996/97, goals=47, appearances=49)
-  Step 3 → create_element_relationship  Ronaldo Nazário → 1996/97 Season Performance  via HAS_PERFORMANCE
-  Step 4 → create_element_relationship  Ronaldo Nazário 1996/97 → FC Barcelona  via PLAYED_FOR
+CORRECT PATTERN — all season-specific connections go through Season Performance:
+  create_entity_type "Season Performance"
+  create_element "Ronaldo Nazário 1996/97"  (Season Performance, fields: season, goals, appearances)
+  create_element_relationship  Ronaldo Nazário → Ronaldo Nazário 1996/97  via HAS_PERFORMANCE
+  create_element_relationship  Ronaldo Nazário 1996/97 → FC Barcelona     via PLAYED_FOR
+  create_element_relationship  Ronaldo Nazário 1996/97 → Ballon d'Or 1996/97  via WON_TROPHY
 
-INCORRECT PATTERN:
-  Adding season=1996/97, goals=47, appearances=49 directly to the Player element — this
-  overwrites itself each season and cannot represent multiple seasons simultaneously.
+INCORRECT PATTERN — DO NOT link season-specific trophies to the Player:
+  ✗  Ronaldo Nazário → Ballon d'Or 1996/97  via HAS_TROPHY   ← WRONG (bypasses season anchor)
+  ✓  Ronaldo Nazário 1996/97 → Ballon d'Or 1996/97  via WON_TROPHY  ← CORRECT
+
+CAREER-LEVEL TROPHIES (no specific season mentioned, e.g. "FIFA 100", "Lifetime achievement")
+  MAY link directly to the Player element. Use your judgement: if a year or season
+  is implied by context, route through Season Performance.
 
 NAMING CONVENTION for per-period elements: "<Parent name> <period>" e.g. "Ronaldo Nazário 1996/97"
 

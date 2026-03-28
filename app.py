@@ -45,6 +45,7 @@ if st.session_state.get("_last_seen_iid") != _current_iid:
     st.session_state["_last_seen_iid"] = _current_iid
     for _fkey in (
         "reg_type_ms",       # Registry entity-type multiselect
+        "_reg_sticky",       # Shadow key for reg_type_ms
         "graph_et_filter",   # Full-graph entity-type filter
         "ont_type_ms",       # Ontology entity-type multiselect
         "reg_search",        # Registry text search
@@ -357,19 +358,23 @@ def render_smart_registry(graph: dict):
     #  stages the new type here where we're still BEFORE the widget render)
     _pending_type = st.session_state.pop("_pending_type_add", None)
     if _pending_type and _pending_type in all_type_names:
-        _cur = list(st.session_state.get("reg_type_ms", []))
-        if _pending_type not in _cur:
-            _cur.append(_pending_type)
-            st.session_state["reg_type_ms"] = _cur  # safe — widget not yet rendered
+        _sticky = list(st.session_state.get("_reg_sticky", []))
+        if _pending_type not in _sticky:
+            _sticky.append(_pending_type)
+            st.session_state["_reg_sticky"] = _sticky
 
     # ── Entity type multi-select with All button ──────────────────────────────
-    # Keep only types that still exist (graph may have grown/shrunk since last run).
-    # Write directly to session_state BEFORE the widget renders so Streamlit uses
-    # the corrected value — avoids the "options changed → widget resets" bug.
-    _existing_selection = st.session_state.get("reg_type_ms", [])
-    _valid_selection = [t for t in _existing_selection if t in all_type_names]
-    if _valid_selection != _existing_selection:
-        st.session_state["reg_type_ms"] = _valid_selection
+    # SHADOW-KEY PATTERN: _reg_sticky is a plain session-state key (never a widget
+    # key) so Streamlit never touches it during widget-state reconciliation.
+    # on_change saves the widget value into _reg_sticky each time the user edits.
+    # Before every render we restore reg_type_ms from _reg_sticky (filtered to
+    # types that still exist), making the selection immune to options-list changes.
+    def _save_reg_sticky():
+        st.session_state["_reg_sticky"] = list(st.session_state.get("reg_type_ms", []))
+
+    _sticky_raw = st.session_state.get("_reg_sticky", [])
+    _restored   = [t for t in _sticky_raw if t in all_type_names]
+    st.session_state["reg_type_ms"] = _restored   # write before widget renders
 
     rc1, rc2 = st.columns([5, 1])
     with rc1:
@@ -379,10 +384,12 @@ def render_smart_registry(graph: dict):
             label_visibility="collapsed",
             placeholder="Select entity types… (use X to clear)",
             key="reg_type_ms",
+            on_change=_save_reg_sticky,
         )
     with rc2:
         if st.button("All", key="reg_select_all", use_container_width=True):
-            st.session_state["reg_type_ms"] = list(all_type_names)
+            st.session_state["_reg_sticky"]  = list(all_type_names)
+            st.session_state["reg_type_ms"]  = list(all_type_names)
             st.rerun()
 
     # ── Search bar ─────────────────────────────────────────────────────────────
@@ -994,7 +1001,7 @@ def render_health_dashboard(graph: dict):
             counts = db.wipe_instance_data(_iid)
             load_graph.clear()
             # Clear filter state so the now-empty KB renders cleanly
-            for _fkey in ("reg_type_ms", "graph_et_filter", "ont_type_ms",
+            for _fkey in ("reg_type_ms", "_reg_sticky", "graph_et_filter", "ont_type_ms",
                           "reg_search", "inline_graph_search", "focus_search",
                           "graph_focus_pick", "wipe_kb_confirm"):
                 st.session_state.pop(_fkey, None)

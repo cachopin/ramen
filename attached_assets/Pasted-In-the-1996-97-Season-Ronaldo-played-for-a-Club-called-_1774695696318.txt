@@ -1,0 +1,48 @@
+In the 1996/97 Season, Ronaldo played for a Club called FC Barcelona. He was unstoppable, scoring 47 Goals in 49 Appearances
+
+✅ Created "Ronaldo Nazário" (type: Player).
+
+season [text]: 1996/97 — The season Ronaldo played for FC Barcelona.
+goals [number]: 47 — The number of goals Ronaldo scored in the 1996/97 season.
+appearances [number]: 49 — The number of appearances Ronaldo made in the 1996/97 season. 💡 "Ronaldo Nazário" looks similar (73%). Say 'merge Ronaldo Nazário' if they're the same entity.
+✅ "Ronaldo Nazário" → "FC Barcelona" via PLAYED_FOR
+
+He won the Ballon d'Or that same year. Mark that as an individual Trophy for him
+
+🤔 I'm about to create 1 new category: "Trophy".
+
+This doesn't exist in your graph yet. Reply yes to proceed with everything, or no to cancel.
+
+yes
+
+📋 Registered new entity type "Trophy".
+
+An award or prize given for a specific achievement in sports or other competitions.
+
+✅ Created "Ballon d'Or 1997" (type: Trophy).
+
+year [date]: 1997 — The year the Ballon d'Or was awarded to Ronaldo.
+📐 Schema updated for "Trophy": registered year (date).
+
+📋 Registered new relationship type "WON". ✅ "Ronaldo Nazário" → "Ballon d'Or 1997" via WON
+
+Ronaldo moved to Inter Milan in 1997. Create his Season Performance for 97/98 with 34 Goals and 47 Appearances. Also, link him to the 'UEFA Cup' trophy won by Inter that year
+
+✅ Created "Inter Milan" (type: Club).
+
+name [text]: Inter Milan — The club Ronaldo moved to in 1997.
+📋 Registered "Season Performance" as a new category. ✅ Created "1997/98 Season Performance" (type: Season Performance).
+
+season [text]: 1997/98 — The season Ronaldo played for Inter Milan.
+goals [number]: 34 — The number of goals Ronaldo scored in the 1997/98 season.
+appearances [number]: 47 — The number of appearances Ronaldo made in the 1997/98 season.
+✅ Created "UEFA Cup 1998" (type: Trophy).
+
+year [date]: 1998 — The year the UEFA Cup was won by Inter Milan.
+📐 Schema updated for "Season Performance": registered season (text), goals (number), appearances (number).
+
+✅ "Ronaldo Nazário" → "Inter Milan" via PLAYED_FOR
+
+📋 Registered new relationship type "HAS_PERFORMANCE". ✅ "Ronaldo Nazário" → "1997/98 Season Performance" via HAS_PERFORMANCE
+
+✅ "Ronaldo Nazário" → "UEFA Cup 1998" via WON

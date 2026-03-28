@@ -361,6 +361,8 @@ Within a single response, ALWAYS emit actions in this order:
 
 { "type": "update_entity_type_description", "entity_type": str }
 
+{ "type": "migrate_to_entity_type", "entity_type": str }
+
 ━━━ DIRECTIVE 10 — DUPLICATE DETECTION & TARGETED MERGES ━━━━━━━━━━━━━━━━━━━━━━
 
 • When the user asks to "find duplicates", "check for repeated items", "which ones are duplicated", "are there any duplicates", or "show me duplicates":
@@ -381,6 +383,16 @@ Within a single response, ALWAYS emit actions in this order:
 
 ══ EXAMPLE: "Merge Ilunion Auditori with Auditori Barcelona" ══
 → { "type": "merge_two_elements", "element_a": "Ilunion Auditori", "element_b": "Auditori Barcelona" }
+
+━━━ DIRECTIVE 10b — SCHEMA MIGRATION ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+• When the system has surfaced a migration offer (💡 **Migration available**) and the user accepts
+  with phrases like "yes migrate", "migrate to X", "yes, migrate them", "do it", "migrate fields":
+  → Emit: { "type": "migrate_to_entity_type", "entity_type": "<the entity type name from the offer>" }
+  → DO NOT emit create_element — the migration handler does the extraction automatically.
+
+══ EXAMPLE: "migrate to Season Performance" ══
+→ { "type": "migrate_to_entity_type", "entity_type": "Season Performance" }
 
 ━━━ DIRECTIVE 11 — UNCONNECTED ELEMENT QUERIES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -1158,6 +1170,119 @@ def handle_link_same_as(element_a_name: str, element_b_name: str, instance_id: s
     )
 
 
+def handle_migrate_to_entity_type(target_et_name: str, instance_id: str) -> str:
+    """
+    Extract fields from elements of OTHER entity types into new elements of
+    `target_et_name`, linking them back. Used after the system surfaces a
+    💡 Migration available prompt.
+    """
+    # Resolve target entity type
+    entity_types = db.list_entity_types(instance_id)
+    target_et = next(
+        (e for e in entity_types if e["name"].lower() == target_et_name.lower()), None
+    )
+    if target_et is None:
+        target_et = next(
+            (e for e in entity_types
+             if target_et_name.lower() in e["name"].lower()
+             or e["name"].lower() in target_et_name.lower()),
+            None,
+        )
+    if target_et is None:
+        return f"❌ Could not find entity type matching **\"{target_et_name}\"**."
+
+    et_id = target_et["id"]
+    et_name = target_et["name"]
+
+    # Derive schema keys from existing elements of this type
+    existing_typed = db.list_elements(instance_id, entity_type_id=et_id)
+    schema_keys: set[str] = set()
+    for el in existing_typed:
+        schema_keys.update((el.get("fields") or {}).keys())
+
+    if not schema_keys:
+        return (
+            f"ℹ️ **{et_name}** has no registered field schema yet — "
+            "add at least one element first so I know which fields to extract."
+        )
+
+    # Find candidates in other entity types
+    candidates = db.find_elements_with_field_keys(
+        list(schema_keys), instance_id, exclude_entity_type_id=et_id
+    )
+    if not candidates:
+        return (
+            f"ℹ️ No elements with fields **{', '.join(sorted(schema_keys))}** "
+            f"found outside of **{et_name}**. Nothing to migrate."
+        )
+
+    rel_type_name = f"HAS_{et_name.upper().replace(' ', '_')}"
+    created_count = 0
+    msgs: list[str] = []
+
+    # Build a one-off entity_type_cache for _auto_ensure_rel_type
+    _et_cache_mig: dict[str, int] = {
+        e["name"].lower(): e["id"] for e in db.list_entity_types(instance_id)
+    }
+
+    for candidate in candidates:
+        src_fields: dict = candidate.get("fields") or {}
+        migrated_fields = {k: v for k, v in src_fields.items() if k in schema_keys}
+        remaining_fields = {k: v for k, v in src_fields.items() if k not in schema_keys}
+
+        # Build a descriptive name for the new element (e.g. "Ronaldo Nazário 1996/97")
+        season_val = None
+        for key in ("season", "year", "period", "date"):
+            if key in migrated_fields:
+                v = migrated_fields[key]
+                season_val = v.get("value", v) if isinstance(v, dict) else v
+                break
+        new_name = (
+            f"{candidate['name']} {season_val}" if season_val
+            else f"{candidate['name']} — {et_name}"
+        )
+
+        # Idempotency: skip if already exists under the target type
+        already = db.find_element_by_exact_name(new_name, et_id, instance_id)
+        if already:
+            msgs.append(f"ℹ️ **\"{new_name}\"** ({et_name}) already exists — skipped.")
+            continue
+
+        new_el = db.create_element(new_name, et_id, migrated_fields, instance_id)
+        if not new_el:
+            msgs.append(f"❌ Failed to create **\"{new_name}\"**.")
+            continue
+
+        created_count += 1
+        msgs.append(f"✅ Created **\"{new_name}\"** ({et_name}).")
+
+        # Link original element → new typed element
+        src_et_id = candidate["entity_type_id"]
+        rel_id, _ = _auto_ensure_rel_type(rel_type_name, src_et_id, et_id, instance_id)
+        if rel_id:
+            db.create_element_relationship(
+                candidate["id"], new_el["id"], rel_id,
+                f"{candidate['name']} has the {et_name} record \"{new_name}\".",
+                instance_id,
+            )
+            msgs.append(
+                f"   ↳ Linked **\"{candidate['name']}\"** → **\"{new_name}\"** "
+                f"via **{rel_type_name}**."
+            )
+
+        # Strip migrated fields from source element
+        if remaining_fields != src_fields:
+            db.force_set_element_fields(candidate["id"], remaining_fields)
+            stripped = ", ".join(sorted(schema_keys))
+            msgs.append(f"   ↳ Removed `{stripped}` from **\"{candidate['name']}\"**.")
+
+    summary = (
+        f"🔀 **Migration complete** — created {created_count} **{et_name}** record(s).\n\n"
+        + "\n".join(msgs)
+    )
+    return summary
+
+
 def handle_find_duplicates(entity_type: str, instance_id: str) -> str:
     """Scan an entity type for likely duplicate elements using embedding similarity."""
     entity_types = db.list_entity_types(instance_id)
@@ -1296,13 +1421,24 @@ def handle_merge_two_elements(
 # ── Element reconciliation ─────────────────────────────────────────────────────
 
 def reconcile_element_semantic(name: str, entity_type_id: int, instance_id: str) -> dict:
+    # ── Step 0: exact case-insensitive name match (immune to embedding drift) ──
+    # Elements are stored with embeddings of "name + fields", so querying with
+    # just "name" gives ~70-75% similarity — below the 0.85 threshold — causing
+    # false duplicates for any element that has fields. Direct DB lookup solves this.
+    exact = db.find_element_by_exact_name(name.strip(), entity_type_id, instance_id)
+    if exact:
+        return {"verdict": "update", "match": exact, "similarity": 1.0}
+
+    # ── Step 1: semantic search (catches near-matches / aliases) ─────────────
     embedding = db.embed(name)
-    matches = db.semantic_search_elements_in_entity(embedding, entity_type_id, instance_id, threshold=0.70, count=5)
+    matches = db.semantic_search_elements_in_entity(
+        embedding, entity_type_id, instance_id, threshold=0.70, count=5
+    )
     if not matches:
         return {"verdict": "new", "match": None, "similarity": 0.0}
     best = matches[0] if isinstance(matches[0], dict) else {}
     sim = best.get("similarity", 0.0)
-    if sim >= 0.85:
+    if sim >= 0.82:
         return {"verdict": "update", "match": best, "similarity": sim}
     return {"verdict": "new", "match": best, "similarity": sim}
 
@@ -1747,6 +1883,9 @@ def process_input(
     # Prevents the same element being created twice when two actions reference it.
     _created_this_batch: dict[tuple, dict] = {}
 
+    # Tracks entity types created this turn for post-loop migration detection
+    _new_et_ids_this_turn: dict[int, str] = {}   # et_id → resolved_name
+
     for action in actions:
         if not isinstance(action, dict):
             continue
@@ -1856,6 +1995,12 @@ def process_input(
             msg = handle_update_entity_type_description(action.get("entity_type", ""), instance_id)
             messages.append(msg)
 
+        # ── Schema Migration ───────────────────────────────────────────────────
+        elif atype == "migrate_to_entity_type":
+            result["mode"] = "create"
+            msg = handle_migrate_to_entity_type(action.get("entity_type", ""), instance_id)
+            messages.append(msg)
+
         # ── Create Entity Type ─────────────────────────────────────────────────
         elif atype == "create_entity_type":
             name = action.get("name", "")
@@ -1864,6 +2009,7 @@ def process_input(
                 name, entity_type_cache, instance_id, context=description
             )
             if was_created:
+                _new_et_ids_this_turn[entity_type_id] = resolved_name
                 messages.append(
                     f"📋 **Registered new entity type \"{resolved_name}\".**\n> {description}"
                 )
@@ -2362,6 +2508,34 @@ def process_input(
             messages.append(
                 f"🤷 {action.get('message', 'I did not understand that. Please rephrase.')}"
             )
+
+    # ── Post-loop: migration detection for newly created entity types ────────────
+    # After all elements are created this turn, check if existing elements in OTHER
+    # entity types have fields that overlap with the new type's schema.
+    if _new_et_ids_this_turn:
+        for new_et_id, new_et_name in _new_et_ids_this_turn.items():
+            new_type_elements = db.list_elements(instance_id, entity_type_id=new_et_id)
+            schema_keys: set[str] = set()
+            for el in new_type_elements:
+                fields = el.get("fields") or {}
+                schema_keys.update(fields.keys())
+            # Only suggest migration when the schema has ≥2 meaningful fields
+            if len(schema_keys) >= 2:
+                candidates = db.find_elements_with_field_keys(
+                    list(schema_keys), instance_id, exclude_entity_type_id=new_et_id
+                )
+                if candidates:
+                    names_list = "\n".join(
+                        f"  - \"{c['name']}\"" for c in candidates[:6]
+                    )
+                    fields_str = ", ".join(sorted(schema_keys))
+                    messages.append(
+                        f"💡 **Migration available**: {len(candidates)} existing element(s) have "
+                        f"fields matching the new **{new_et_name}** schema "
+                        f"(`{fields_str}`):\n{names_list}\n"
+                        f"Reply **'migrate to {new_et_name}'** to extract those fields into "
+                        f"proper **{new_et_name}** records linked back to their owners."
+                    )
 
     if messages:
         result["message"] = "\n\n".join(messages)

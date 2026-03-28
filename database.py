@@ -367,6 +367,70 @@ def delete_element(element_id: int) -> dict:
     return {"deleted": True, "id": element_id}
 
 
+def find_element_by_exact_name(
+    name: str,
+    entity_type_id: int,
+    instance_id: str,
+) -> Optional[dict]:
+    """
+    Case-insensitive exact name match within an entity type.
+    Returns the element dict or None. Used by reconcile before semantic search
+    to avoid the embedding-drift false-negative that causes duplicates.
+    """
+    client = get_client()
+    res = (
+        client.table("elements")
+        .select("id, name, entity_type_id, fields")
+        .eq("instance_id", instance_id)
+        .eq("entity_type_id", entity_type_id)
+        .ilike("name", name.strip())
+        .limit(1)
+        .execute()
+    )
+    if res.data:
+        row = res.data[0]
+        if isinstance(row.get("fields"), str):
+            import json as _json
+            row["fields"] = _json.loads(row["fields"])
+        return row
+    return None
+
+
+def find_elements_with_field_keys(
+    field_keys: list[str],
+    instance_id: str,
+    exclude_entity_type_id: Optional[int] = None,
+) -> list[dict]:
+    """
+    Return all elements (in the instance) that have ALL of the given field keys.
+    Used for migration detection when a new entity type is registered.
+    """
+    if not field_keys:
+        return []
+    client = get_client()
+    res = (
+        client.table("elements")
+        .select("id, name, entity_type_id, fields")
+        .eq("instance_id", instance_id)
+        .execute()
+    )
+    results = []
+    for row in res.data or []:
+        if exclude_entity_type_id and row.get("entity_type_id") == exclude_entity_type_id:
+            continue
+        fields = row.get("fields") or {}
+        if isinstance(fields, str):
+            import json as _json
+            try:
+                fields = _json.loads(fields)
+            except Exception:
+                fields = {}
+        if all(k in fields for k in field_keys):
+            row["fields"] = fields
+            results.append(row)
+    return results
+
+
 def find_elements_by_name(
     name: str,
     instance_id: str,

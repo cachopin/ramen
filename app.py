@@ -403,8 +403,7 @@ def render_smart_registry(graph: dict):
         )
     with rc2:
         if st.button("All", key="reg_select_all", use_container_width=True):
-            st.session_state["_reg_sticky"]  = list(all_type_names)
-            st.session_state["reg_type_ms"]  = list(all_type_names)
+            st.session_state["_reg_sticky"] = list(all_type_names)
             st.rerun()
 
     # ── Search bar ─────────────────────────────────────────────────────────────

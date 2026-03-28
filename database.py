@@ -371,6 +371,40 @@ def update_element_fields(element_id: int, new_metadata: dict) -> dict:
     return res.data[0] if res.data else {}
 
 
+def add_alias_to_element(element_id: int, alias: str) -> bool:
+    """
+    Append `alias` to the element's `also_known_as` field (comma-separated list).
+    Creates the field if it doesn't exist; extends it if it does.
+    Returns True on success, False on failure.
+    """
+    try:
+        existing = get_element(element_id)
+        if not existing:
+            return False
+        current_fields: dict = dict(existing.get("fields") or {})
+        aka = current_fields.get("also_known_as")
+        if aka and isinstance(aka, dict):
+            cur_val = aka.get("value", "")
+            aliases = [a.strip() for a in cur_val.split(",") if a.strip()]
+            if alias not in aliases:
+                aliases.append(alias)
+            new_val = ", ".join(aliases)
+        else:
+            new_val = alias
+        current_fields["also_known_as"] = {
+            "value": new_val,
+            "type": "text",
+            "description": "Alternative name(s) or alias(es) for this entity.",
+        }
+        new_embedding = embed(_element_embed_text(existing["name"], current_fields))
+        get_client().table("elements").update(
+            {"fields": current_fields, "embedding": new_embedding}
+        ).eq("id", element_id).execute()
+        return True
+    except Exception:
+        return False
+
+
 def get_element(element_id: int) -> Optional[dict]:
     client = get_client()
     res = (

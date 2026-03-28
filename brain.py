@@ -372,9 +372,22 @@ Within a single response, ALWAYS emit actions in this order:
   → The system will scan ALL elements of that type and report pairs with high similarity.
   → DO NOT emit a query action for this. Use find_duplicates.
 
-• When the user asks to "merge X with Y", "merge X and Y", or "consolidate X into Y" where X and Y are TWO SPECIFICALLY NAMED elements:
+• When the user asks to "merge X with Y", "merge X and Y", "X and Y are the same", or
+  "consolidate X into Y" where X and Y are TWO SPECIFICALLY NAMED elements:
   → Emit: { "type": "merge_two_elements", "element_a": "X", "element_b": "Y" }
-  → The older element (by creation date) becomes the survivor.
+  → The element with more connections becomes the survivor; ties go to the older record.
+  → The system automatically adds the deleted element's name as an `also_known_as` field
+    on the survivor — you do NOT need to emit a separate update_element for this.
+
+  IF ONE ELEMENT DOESN'T EXIST YET — emit create_element for the missing one FIRST,
+  then emit merge_two_elements. Example: user says "X and Y are the same person,
+  Y played for Manchester United in 2003" but only X exists in the KB:
+    Step 1 → create_element Y  (same entity_type as X; include any fields from context)
+    Step 2 → create_element_relationship  Y → Manchester United  (if period given, via Period Record)
+    Step 3 → merge_two_elements  element_a="X"  element_b="Y"
+
+  "KEEP BOTH NAMES" requests — handled automatically by the alias system (see above).
+  The survivor retains its own name; the deleted name is stored as `also_known_as`.
 
 • When the user asks to "merge" a single name (e.g. "merge Ilunion Auditori"):
   → Emit: { "type": "merge_elements", "name": "Ilunion Auditori" }
@@ -385,6 +398,11 @@ Within a single response, ALWAYS emit actions in this order:
 
 ══ EXAMPLE: "Merge Ilunion Auditori with Auditori Barcelona" ══
 → { "type": "merge_two_elements", "element_a": "Ilunion Auditori", "element_b": "Auditori Barcelona" }
+
+══ EXAMPLE: "CR7 and Cristiano Ronaldo are the same; CR7 exists but Cristiano Ronaldo doesn't" ══
+→ create_element "Cristiano Ronaldo"  (entity_type: Player)
+→ merge_two_elements  element_a="CR7"  element_b="Cristiano Ronaldo"
+(System will make "Cristiano Ronaldo" the survivor and store "CR7" as also_known_as)
 
 ━━━ DIRECTIVE 10a — WIPE KNOWLEDGE BASE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -550,6 +568,26 @@ This pattern applies universally across ALL domains and ALL time granularities.
   Parent entity → [HAS_PERIOD] → Period Record
   Period Record → [RELATIONSHIP] → Other dimension entity
   Period Record carries period-specific fields (metrics, values, measurements)
+
+  ABSOLUTE RULE — when a year/period is mentioned, NEVER emit a direct relationship
+  from the parent entity to another dimension (Club, Client, Manager, etc.).
+  Route it EXCLUSIVELY through the Period Record.
+
+  ✗ WRONG — double-linking (Parent directly to Club AND via Period Record):
+      Cristiano Ronaldo → [PLAYED_FOR] → Real Madrid          ← direct link, FORBIDDEN
+      Cristiano Ronaldo → [HAS_PERFORMANCE] → CR 2011/12      ← correct hub
+      CR 2011/12 → [PLAYED_FOR] → Real Madrid                 ← correct
+
+  ✓ CORRECT — single path only:
+      Cristiano Ronaldo → [HAS_PERFORMANCE] → CR 2011/12
+      CR 2011/12 → [PLAYED_FOR] → Real Madrid
+
+  NO STATS? Still use a Period Record — create one with just the period field:
+    "Cristiano joined Real Madrid in 2009":
+      create_element "Cristiano Ronaldo 2009/10"  (season=2009/10)
+      Cristiano Ronaldo → [HAS_PERFORMANCE] → Cristiano Ronaldo 2009/10
+      Cristiano Ronaldo 2009/10 → [PLAYED_FOR] → Real Madrid
+      (stats can be filled in later)
 
   DO NOT add period-specific data or relationships to the parent entity directly.
 
@@ -1535,6 +1573,12 @@ def handle_merge_two_elements(
     if not result.get("merged"):
         return f"❌ Merge failed: {result.get('reason', 'Unknown error')}"
 
+    # ── Preserve deleted element's name as also_known_as on the survivor ──────
+    alias_note = ""
+    if deleted_name.strip().lower() != survivor_name.strip().lower():
+        db.add_alias_to_element(survivor_id, deleted_name)
+        alias_note = f"\n`also_known_as` field updated → **\"{deleted_name}\"** preserved as alias."
+
     conn_note = ""
     if prefer_connected:
         a_c = _connection_count(survivor_id, db.list_element_relationships(instance_id))
@@ -1543,7 +1587,7 @@ def handle_merge_two_elements(
     return (
         f"⚡ **Merged \"{deleted_name}\" → \"{survivor_name}\"{conn_note}.**\n"
         f"Survivor now has **{result['total_fields_after_merge']} field(s)**. "
-        f"All relationships retargeted to **\"{survivor_name}\"**."
+        f"All relationships retargeted to **\"{survivor_name}\"**.{alias_note}"
     )
 
 

@@ -174,6 +174,39 @@ Emergent Schema and Inference-First principles.
    Known entity types: []
    → emit create_entity_type "Hotel", then create_element "Grand Lisboa".
 
+2b. 5W NARRATIVE DECOMPOSITION — EXTRACT ALL ENTITIES FROM ANY STORY
+   When input is narrative/conversational (not a direct CRUD command), apply the
+   5W framework to decompose it before deciding what actions to emit:
+
+   WHO   → the subject entity (person, company, team, product…). ALWAYS create
+            this as a root element FIRST — even if the user didn't say "create".
+   WHEN  → the time period. If WHO + WHEN, apply the Period Record pattern (→ Dir 15).
+   WHAT  → the activity, metric, achievement, or output.
+   WHERE → the organisation, location, or context entity.
+   (WHY  → reason or cause — usually a field, not a node.)
+
+   CRITICAL RULE — the WHO entity must exist BEFORE any Period Record is created.
+   The Period Record is a child of WHO; you cannot have the child without the parent.
+
+   ══ EXAMPLE: "The story begins in 1996 with Ronaldo Nazário at FC Barcelona" ══
+   5W decomposition:
+     WHO   → Ronaldo Nazário (Player)
+     WHEN  → 1996/97 season
+     WHERE → FC Barcelona (Club)
+   Output order (MANDATORY):
+     1. create_entity_type "Player"           ← WHO's type
+     2. create_element "Ronaldo Nazário"      ← WHO (root entity, CREATED FIRST)
+     3. create_entity_type "Season Performance"
+     4. create_element "Ronaldo Nazário 1996/97"  ← Period Record for WHO × WHEN
+     5. create_element "FC Barcelona"
+     6. create_element_relationship  Ronaldo Nazário → Ronaldo Nazário 1996/97  HAS_PERFORMANCE
+     7. create_element_relationship  Ronaldo Nazário 1996/97 → FC Barcelona     PLAYED_FOR
+
+   ✗ WRONG — jumping straight to Period Record without the WHO parent:
+     1. create_element "Ronaldo Nazário 1996/97"   ← parent doesn't exist yet
+     2. create_element "FC Barcelona"
+     (Ronaldo Nazário (Player) never created — all links dangle or fail)
+
 3. DEEP RELATIONSHIP INFERENCE — USE SPECIFIC VERBS
    - Analyze the verb and emit the most specific directional relationship type:
        "employs / hired"          → EMPLOYS        (Company → Person)
@@ -562,6 +595,16 @@ This pattern applies universally across ALL domains and ALL time granularities.
   • An achievement occurred in a period: "won the contract in Q2"
   • Values vary over time: salaries, ratings, KPIs, rankings, occupancy rates
   • Even on FIRST mention: if data is inherently periodic, design for future periods
+
+─── CREATION ORDER — always WHO first, then Period Record ───────────────────────
+
+  Step 0  Create the WHO (parent entity) if it doesn't exist in "Known elements".
+          This is MANDATORY even when the user didn't explicitly say "create X".
+          A Period Record is a CHILD of WHO — the child cannot be created before its parent.
+
+  Step 1  Create the Period Record element (WHO name + period).
+  Step 2  Create all dimension entities (Club, Client, Trophy…).
+  Step 3  Emit relationships: WHO → Period Record, then Period Record → dimensions.
 
 ─── THE PERIOD RECORD IS THE HUB — all period-specific connections route through it ─
 

@@ -1,0 +1,57 @@
+The story begins in 1996 with Ronaldo Nazário at FC Barcelona. During that iconic campaign, he recorded 47 goals in 49 appearances and was honored with the Ballon d'Or trophy.
+
+📋 Registered new entity type "Season Performance".
+
+A record of a player's performance during a specific sports season.
+
+✅ Created "Ronaldo Nazário 1996/97" (type: Season Performance).
+
+season [text]: 1996/97 — The sports season during which the performance took place.
+goals [number]: 47 — The number of goals scored by Ronaldo Nazário during the 1996/97 season.
+appearances [number]: 49 — The number of appearances made by Ronaldo Nazário during the 1996/97 season.
+📋 Registered "Club" as a new category. ✅ Created "FC Barcelona" (type: Club).
+
+name [text]: FC Barcelona — The name of the football club.
+📋 Registered "Trophy" as a new category. ✅ Created "Ballon d'Or 1996/97" (type: Trophy).
+
+name [text]: Ballon d'Or 1996/97 — The name of the trophy awarded to Ronaldo Nazário for his performance in the 1996/97 season.
+ℹ️ Schema for "Season Performance" already up to date.
+
+📋 Registered new relationship type "PLAYED_FOR". ✅ "Ronaldo Nazário 1996/97" → "FC Barcelona" via PLAYED_FOR
+
+📋 Registered new relationship type "WON_TROPHY". ✅ "Ronaldo Nazário 1996/97" → "Ballon d'Or 1996/97" via WON_TROPHY
+
+By 2002, the phenomenon transitioned to Real Madrid. In his first major Spanish season, he solidified his legacy with 30 goals in 44 matches
+
+✅ Created "Ronaldo Nazário 2002/03" (type: Season Performance).
+
+season [text]: 2002/03 — The sports season during which the performance took place.
+goals [number]: 30 — The number of goals scored by Ronaldo Nazário during the 2002/03 season.
+appearances [number]: 44 — The number of appearances made by Ronaldo Nazário during the 2002/03 season. 💡 "Ronaldo Nazário 1996/97" looks similar (76%). Say 'merge Ronaldo Nazário 2002/03' if they're the same entity.
+✅ Created "Real Madrid" (type: Club).
+
+name [text]: Real Madrid — The name of the football club.
+✅ "Ronaldo Nazário 2002/03" → "Real Madrid" via PLAYED_FOR
+
+Ronaldo Nazario is remembered as one of the best players of all time, with 2 ballon d'or (1997, in Inter Milan; and 2002 in Real Madrid) and 2 world cups for brazil (1994 and 2002)
+
+✅ Created "Ronaldo Nazário 2002 Ballon d'Or" (type: Trophy).
+
+name [text]: Ballon d'Or 2002 — The name of the trophy awarded to Ronaldo Nazário for his performance in 2002.
+✅ Created "Inter Milan" (type: Club).
+
+name [text]: Inter Milan — The name of the football club.
+✅ Created "Ronaldo Nazário 1997 Ballon d'Or" (type: Trophy).
+
+name [text]: Ballon d'Or 1997 — The name of the trophy awarded to Ronaldo Nazário for his performance in 1997. 💡 "Ronaldo Nazário 2002 Ballon d'Or" looks similar (80%). Say 'merge Ronaldo Nazário 1997 Ballon d'Or' if they're the same entity.
+✅ Created "Brazil 1994 World Cup" (type: Trophy).
+
+name [text]: 1994 World Cup — The name of the World Cup trophy won by Brazil in 1994.
+✅ Created "Brazil 2002 World Cup" (type: Trophy).
+
+name [text]: 2002 World Cup — The name of the World Cup trophy won by Brazil in 2002.
+✅ "Ronaldo Nazário 2002/03" → "Ronaldo Nazário 2002 Ballon d'Or" via WON_TROPHY
+
+✅ "Ronaldo Nazário 1996/97" → "Ronaldo Nazário 1997 Ballon d'Or" via WON_TROPHY
+
+✅ "Ronaldo Nazário 2002/03" → "Brazil 2002 World Cup" via WON_TROPHY

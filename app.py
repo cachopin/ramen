@@ -363,14 +363,19 @@ def render_smart_registry(graph: dict):
             st.session_state["reg_type_ms"] = _cur  # safe — widget not yet rendered
 
     # ── Entity type multi-select with All button ──────────────────────────────
+    # Keep only types that still exist (graph may have grown/shrunk since last run).
+    # Write directly to session_state BEFORE the widget renders so Streamlit uses
+    # the corrected value — avoids the "options changed → widget resets" bug.
+    _existing_selection = st.session_state.get("reg_type_ms", [])
+    _valid_selection = [t for t in _existing_selection if t in all_type_names]
+    if _valid_selection != _existing_selection:
+        st.session_state["reg_type_ms"] = _valid_selection
+
     rc1, rc2 = st.columns([5, 1])
     with rc1:
-        # Restore previously-selected types (filtered to types that still exist)
-        _prior = [t for t in st.session_state.get("reg_type_ms", []) if t in all_type_names]
         selected_types: list[str] = st.multiselect(
             "types",
             options=all_type_names,
-            default=_prior,
             label_visibility="collapsed",
             placeholder="Select entity types… (use X to clear)",
             key="reg_type_ms",

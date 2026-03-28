@@ -508,6 +508,36 @@ Correct:
 Incorrect:
   entity_type="BREEAM Certificate" (over-splitting — makes the graph too fragmented)
 
+━━━ DIRECTIVE 15 — TIME-SERIES & PER-PERIOD RECORDS ━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+CORE RULE — Repeated measurements belong on their OWN entity type, not on the parent.
+
+If the user describes an entity performing something ACROSS MULTIPLE TIME PERIODS
+(seasons, years, quarters, contracts, stints), you MUST create a dedicated entity type
+for the per-period record (e.g. "Season Performance", "Contract", "Term", "Stint") instead
+of adding season/year/period fields directly to the parent entity.
+
+TRIGGER SIGNALS:
+- A named time period is mentioned: "in the 1996/97 season", "in Q3 2024", "during his stint at"
+- Numeric stats are tied to a specific period: "scoring 47 goals in 49 appearances"
+- The user implies MORE seasons/periods will follow (even on first mention — design for it)
+
+CORRECT PATTERN (player with season stats):
+  Step 1 → create_entity_type "Season Performance" (A record of a player's stats in one season)
+  Step 2 → create_element "Ronaldo Nazário 1996/97" (type: Season Performance,
+           fields: season=1996/97, goals=47, appearances=49)
+  Step 3 → create_element_relationship  Ronaldo Nazário → 1996/97 Season Performance  via HAS_PERFORMANCE
+  Step 4 → create_element_relationship  Ronaldo Nazário 1996/97 → FC Barcelona  via PLAYED_FOR
+
+INCORRECT PATTERN:
+  Adding season=1996/97, goals=47, appearances=49 directly to the Player element — this
+  overwrites itself each season and cannot represent multiple seasons simultaneously.
+
+NAMING CONVENTION for per-period elements: "<Parent name> <period>" e.g. "Ronaldo Nazário 1996/97"
+
+If the parent entity already has season/goal/appearance fields from a previous (incorrect)
+turn, offer migration immediately using the migrate_to_entity_type action.
+
 ━━━ STRICT RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 - Every field MUST include "value", "type", AND "description". No exceptions.

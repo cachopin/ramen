@@ -38,6 +38,23 @@ for _k, _v in _SS_DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
+# ── Instance-change detection ───────────────────────────────────────────────────
+# Must run BEFORE any filter widget renders so all multiselects start clean.
+_current_iid = st.session_state.active_instance_id
+if st.session_state.get("_last_seen_iid") != _current_iid:
+    st.session_state["_last_seen_iid"] = _current_iid
+    for _fkey in (
+        "reg_type_ms",       # Registry entity-type multiselect
+        "graph_et_filter",   # Full-graph entity-type filter
+        "ont_type_ms",       # Ontology entity-type multiselect
+        "reg_search",        # Registry text search
+        "inline_graph_search",
+        "focus_search",
+        "graph_focus_pick",
+        "_pending_type_add",
+    ):
+        st.session_state.pop(_fkey, None)
+
 # ── Graph node-click navigation via query param ─────────────────────────────────
 # pyvis injects ?ramen_node=<id> into the parent URL when a node is clicked.
 # We consume it here, set active_element_id + nav_override, and let the render

@@ -296,6 +296,19 @@ Emergent Schema and Inference-First principles.
      Optional "return_entity_type": filter traversed nodes to a given entity type
 
    • CALCULATE (aggregation: SUM/AVERAGE/COUNT/MAX/MIN, field)
+     Aggregate a field across ALL elements currently in the result set.
+     Use when the result set IS the thing being measured (all periods, all certs, etc.)
+
+   • GROUP_CALCULATE (aggregation, field, direction, relationship_type?, return_entity_type?)
+     Per-parent roll-up: for each element in result_set, traverse to connected
+     nodes and aggregate `field` on those children — returning one value PER parent.
+     Use when the question compares parents by a field that lives on their children.
+     Parameters:
+       direction            "outgoing" (default) | "incoming" | "any"
+       relationship_type    optional — restrict traversal to a specific rel type
+       return_entity_type   optional — filter child nodes to a specific entity type
+       aggregation          SUM | AVERAGE | COUNT | MAX | MIN
+       field                the field name to aggregate on the child nodes
 
    • ANSWER (format description)
 
@@ -314,6 +327,21 @@ Emergent Schema and Inference-First principles.
    ══ EXAMPLE: "What is the average score of all certificates?" ══
    step 1: FILTER_ELEMENTS  entity_type="Certificate"  conditions=[]
    step 2: CALCULATE  aggregation="AVERAGE"  field="points"
+   step 3: ANSWER
+
+   ══ EXAMPLE: "Compare total goals of every player" ══
+   step 1: FILTER_ELEMENTS  entity_type="Player"  conditions=[]
+   step 2: GROUP_CALCULATE  aggregation="SUM"  field="goals"
+           direction="outgoing"  relationship_type="HAS_PERFORMANCE"
+           return_entity_type="Season Performance"
+   step 3: ANSWER  format="Ranked leaderboard of players by total goals"
+
+   ══ EXAMPLE: "How many goals did each Ronaldo score?" ══
+   step 1: FILTER_ELEMENTS  entity_type="Player"
+           conditions=[{"field": "name", "operator": "contains", "value": "Ronaldo"}]
+   step 2: GROUP_CALCULATE  aggregation="SUM"  field="goals"
+           direction="outgoing"  relationship_type="HAS_PERFORMANCE"
+           return_entity_type="Season Performance"
    step 3: ANSWER
 
 7. RELATIONSHIP REPLACEMENT (CRITICAL — READ CAREFULLY)
@@ -648,10 +676,16 @@ This pattern applies universally across ALL domains and ALL time granularities.
 
   NO STATS? Still use a Period Record — create one with just the period field:
     "Cristiano joined Real Madrid in 2009":
-      create_element "Cristiano Ronaldo 2009/10"  (season=2009/10)
+      create_element "Cristiano Ronaldo 2009/10"  (season=2009/10)  ← ONLY the season field
       Cristiano Ronaldo → [HAS_PERFORMANCE] → Cristiano Ronaldo 2009/10
       Cristiano Ronaldo 2009/10 → [PLAYED_FOR] → Real Madrid
-      (stats can be filled in later)
+      (stats can be filled in later — DO NOT invent goals=0 or appearances=0)
+
+  NO PHANTOM FIELDS — only store data explicitly stated in the user's input:
+    ✗ WRONG: create_element "Cristiano Ronaldo 2009/10"  (season=2009/10, goals=0, appearances=0)
+    ✓ CORRECT: create_element "Cristiano Ronaldo 2009/10"  (season=2009/10)
+    A field that was not mentioned in the input must not be invented or defaulted.
+    If the user said "60 goals" — include goals=60. If they said nothing — omit the field.
 
   DO NOT add period-specific data or relationships to the parent entity directly.
 
@@ -1742,6 +1776,7 @@ def execute_query_plan(plan: list[dict], question: str, instance_id: str) -> str
     calc_result: Any = None
     calc_field: str = ""
     calc_agg: str = ""
+    group_calc_result: Optional[list] = None  # for GROUP_CALCULATE
     _filter_unconnected_applied: bool = False
     _filter_unconnected_anchor: str = ""
 
@@ -1919,6 +1954,93 @@ def execute_query_plan(plan: list[dict], question: str, instance_id: str) -> str
                         calc_result = min(values)
                 else:
                     calc_result = 0
+
+        elif op == "GROUP_CALCULATE":
+            # Per-parent aggregation: for each element in result_set, traverse to
+            # child nodes and aggregate a field, returning one value per parent.
+            gc_direction = step.get("direction", "outgoing")
+            gc_rel_filter = (step.get("relationship_type") or "").lower()
+            gc_return_type = (step.get("return_entity_type") or "").lower()
+            gc_agg = step.get("aggregation", "SUM")
+            gc_field = step.get("field", "")
+
+            # Resolve optional relationship type filter to an ID
+            gc_rel_type_id: Optional[int] = None
+            if gc_rel_filter:
+                for rt in db.list_relationship_types(instance_id):
+                    if rt["name"].lower() == gc_rel_filter:
+                        gc_rel_type_id = rt["id"]
+                        break
+
+            # Resolve optional child entity type filter
+            gc_child_type_id: Optional[int] = None
+            if gc_return_type:
+                type_id_map_lower = {v.lower(): k for k, v in all_entity_types.items()}
+                gc_child_type_id = type_id_map_lower.get(gc_return_type)
+
+            group_calc_result = []
+            for parent_el in result_set:
+                parent_id = parent_el["id"]
+                child_ids: set[int] = set()
+                for rel in all_rels:
+                    if gc_rel_type_id and rel.get("relationship_type_id") != gc_rel_type_id:
+                        continue
+                    from_id = rel.get("from_element_id")
+                    to_id = rel.get("to_element_id")
+                    if gc_direction in ("outgoing", "any") and from_id == parent_id and to_id:
+                        child_ids.add(to_id)
+                    if gc_direction in ("incoming", "any") and to_id == parent_id and from_id:
+                        child_ids.add(from_id)
+
+                child_els = [el_id_map[eid] for eid in child_ids if eid in el_id_map]
+                if gc_child_type_id:
+                    child_els = [e for e in child_els if e.get("entity_type_id") == gc_child_type_id]
+
+                values: list[float] = []
+                for el in child_els:
+                    fields = el.get("fields") or {}
+                    fd = fields.get(gc_field)
+                    if fd is None:
+                        continue
+                    raw_val = fd.get("value") if isinstance(fd, dict) else fd
+                    try:
+                        values.append(float(str(raw_val).replace(",", ".").replace("%", "")))
+                    except (ValueError, TypeError):
+                        pass
+
+                if gc_agg == "COUNT":
+                    agg_val: Any = len(child_els)
+                elif values:
+                    if gc_agg == "SUM":
+                        agg_val = sum(values)
+                    elif gc_agg == "AVERAGE":
+                        agg_val = round(sum(values) / len(values), 2)
+                    elif gc_agg == "MAX":
+                        agg_val = max(values)
+                    elif gc_agg == "MIN":
+                        agg_val = min(values)
+                    else:
+                        agg_val = sum(values)
+                else:
+                    agg_val = None  # no data for this parent
+
+                group_calc_result.append((parent_el["name"], agg_val, len(child_els)))
+
+            # Sort: those with data first, descending by value
+            group_calc_result.sort(key=lambda x: (x[1] is None, -(x[1] or 0)))
+            print(f"[GROUP_CALCULATE] {gc_agg}({gc_field}) → {len(group_calc_result)} groups", flush=True)
+
+    # ── Return: GROUP_CALCULATE (ranked leaderboard) ──
+    if group_calc_result is not None:
+        lines = []
+        for name, val, child_count in group_calc_result:
+            if val is None:
+                lines.append(f"- **{name}**: — *(no `{gc_field}` data across {child_count} period record(s))*")
+            else:
+                display = int(val) if isinstance(val, float) and val == int(val) else val
+                lines.append(f"- **{name}**: {display} *(across {child_count} period record(s))*")
+        header = f"**{gc_agg} of `{gc_field}` per element** ({len(group_calc_result)} group(s)):\n"
+        return header + "\n".join(lines)
 
     if calc_result is not None:
         el_names = [e["name"] for e in result_set[:8]]

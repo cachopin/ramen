@@ -508,45 +508,106 @@ Correct:
 Incorrect:
   entity_type="BREEAM Certificate" (over-splitting — makes the graph too fragmented)
 
-━━━ DIRECTIVE 15 — TIME-SERIES & PER-PERIOD RECORDS ━━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━ DIRECTIVE 15 — TIME-VARYING DIMENSIONS: THE PERIOD RECORD PATTERN ━━━━━━━━━
 
-CORE RULE — The Season Performance element is the TEMPORAL ANCHOR (fact hub) for
-EVERY season-specific fact: stats, club, AND trophies won that season.
+CORE PRINCIPLE — Any attribute or relationship that changes across time periods
+belongs on a PERIOD RECORD element, not on the parent entity.
 
-Think of it like a fact table in a data warehouse:
-  Player, Club, Trophy = dimension entities (timeless)
-  Season Performance   = fact entity (one row per player × season)
+Think of this exactly like a data warehouse star schema:
+  Parent entity  = dimension table  (timeless identity: a company, person, asset)
+  Period Record  = fact table        (one row per entity × time period)
+  Connected entities = other dimensions (employer, client, market, location…)
 
-If the user describes an entity performing across MULTIPLE TIME PERIODS
-(seasons, years, quarters, stints), create a dedicated entity type for the
-per-period record (e.g. "Season Performance", "Contract", "Term") instead of
-adding season/year/period fields directly to the parent entity.
+This pattern applies universally across ALL domains and ALL time granularities.
 
-TRIGGER SIGNALS:
-- A named time period is mentioned: "in the 1996/97 season", "in Q3 2024"
-- Numeric stats are tied to a specific period: "scoring 47 goals in 49 appearances"
-- A trophy is won "that year", "that season", or "during his time at [club]"
-- The user implies MORE seasons/periods will follow (design for it even on first mention)
+─── TIME GRANULARITIES & PERIOD FORMAT ──────────────────────────────────────────
 
-CORRECT PATTERN — all season-specific connections go through Season Performance:
-  create_entity_type "Season Performance"
-  create_element "Ronaldo Nazário 1996/97"  (Season Performance, fields: season, goals, appearances)
-  create_element_relationship  Ronaldo Nazário → Ronaldo Nazário 1996/97  via HAS_PERFORMANCE
-  create_element_relationship  Ronaldo Nazário 1996/97 → FC Barcelona     via PLAYED_FOR
-  create_element_relationship  Ronaldo Nazário 1996/97 → Ballon d'Or 1996/97  via WON_TROPHY
+  Granularity   Period format in element name        Example entity type name
+  ─────────────────────────────────────────────────────────────────────────────
+  Annual        YYYY                                 Annual Report, Fiscal Year
+  Fiscal year   FY2024                               Fiscal Period
+  Quarter       Q1 2024 / Q3 FY2024                 Quarterly Report
+  Month         January 2024 / 2024-01               Monthly Summary
+  Week          W12 2024                             Weekly Record
+  Day           2024-03-28                           Daily Log
+  Hour/instant  2024-03-28 14:00                     Event Record
+  Sports season 1996/97 / 2023-24                   Season Performance
+  Project cycle Sprint 3 / Phase 2 / Cohort 7       Sprint Record, Phase Record
+  Custom period named naturally ("Q4 Campaign")      Campaign Period
 
-INCORRECT PATTERN — DO NOT link season-specific trophies to the Player:
-  ✗  Ronaldo Nazário → Ballon d'Or 1996/97  via HAS_TROPHY   ← WRONG (bypasses season anchor)
-  ✓  Ronaldo Nazário 1996/97 → Ballon d'Or 1996/97  via WON_TROPHY  ← CORRECT
+─── TRIGGER SIGNALS (apply to ANY domain) ───────────────────────────────────────
 
-CAREER-LEVEL TROPHIES (no specific season mentioned, e.g. "FIFA 100", "Lifetime achievement")
-  MAY link directly to the Player element. Use your judgement: if a year or season
-  is implied by context, route through Season Performance.
+  Fire this pattern whenever:
+  • A time period is named or implied: "in 2024", "last quarter", "during Q3"
+  • A measurement is tied to a period: "$4.2M revenue in 2023"
+  • A relationship held for a period: "she managed the Berlin office in 2022"
+  • An achievement occurred in a period: "won the contract in Q2"
+  • Values vary over time: salaries, ratings, KPIs, rankings, occupancy rates
+  • Even on FIRST mention: if data is inherently periodic, design for future periods
 
-NAMING CONVENTION for per-period elements: "<Parent name> <period>" e.g. "Ronaldo Nazário 1996/97"
+─── THE PERIOD RECORD IS THE HUB — all period-specific connections route through it ─
 
-If the parent entity already has season/goal/appearance fields from a previous (incorrect)
-turn, offer migration immediately using the migrate_to_entity_type action.
+  Parent entity → [HAS_PERIOD] → Period Record
+  Period Record → [RELATIONSHIP] → Other dimension entity
+  Period Record carries period-specific fields (metrics, values, measurements)
+
+  DO NOT add period-specific data or relationships to the parent entity directly.
+
+─── DOMAIN EXAMPLES ─────────────────────────────────────────────────────────────
+
+  FINANCE — Company quarterly financials:
+    entity type  "Quarterly Report"
+    element      "Acme Corp Q3 2024"  (revenue=4.2M, ebitda=0.8M, headcount=320)
+    Acme Corp → [HAS_REPORT] → Acme Corp Q3 2024
+    Acme Corp Q3 2024 → [AUDITED_BY] → Deloitte
+
+  HR — Employee annual review:
+    entity type  "Annual Review"
+    element      "Alice Smith 2024"   (rating=4.2, salary=95000, role=Senior Analyst)
+    Alice Smith → [HAS_REVIEW] → Alice Smith 2024
+    Alice Smith 2024 → [REPORTED_TO] → Bob Carter
+    Alice Smith 2024 → [WORKED_IN] → London Office
+
+  REAL ESTATE — Property monthly rental:
+    entity type  "Rental Period"
+    element      "123 Main St January 2024"  (rent=2800, occupancy=100%, tenant=Acme)
+    123 Main St → [HAS_PERIOD] → 123 Main St January 2024
+    123 Main St January 2024 → [LEASED_TO] → Acme Corp
+
+  SPORTS — Player season performance:
+    entity type  "Season Performance"
+    element      "Ronaldo Nazário 1996/97"  (goals=47, appearances=49)
+    Ronaldo Nazário → [HAS_PERFORMANCE] → Ronaldo Nazário 1996/97
+    Ronaldo Nazário 1996/97 → [PLAYED_FOR] → FC Barcelona
+    Ronaldo Nazário 1996/97 → [WON_TROPHY] → Ballon d'Or 1996/97
+
+  PROJECTS — Sprint metrics:
+    entity type  "Sprint Record"
+    element      "Atlas Sprint 4"  (velocity=42, stories_completed=18, bugs=3)
+    Atlas Project → [HAS_SPRINT] → Atlas Sprint 4
+    Atlas Sprint 4 → [LED_BY] → Carol Lopez
+
+─── ENTITY TYPE NAMING ──────────────────────────────────────────────────────────
+
+  Choose the most natural name for the domain and granularity. Examples:
+  "Annual Report", "Quarterly Earnings", "Monthly Budget", "Daily Log",
+  "Season Performance", "Sprint Record", "Employment Period", "Lease Term",
+  "Clinical Visit", "Campaign Period", "Contract Period".
+  Do NOT always default to "Season Performance" — match the domain language.
+
+─── TIMELESS vs PERIOD-SPECIFIC ─────────────────────────────────────────────────
+
+  Timeless (put on parent entity):   name, founding date, nationality, category,
+                                      permanent role, biography, identifier codes.
+  Period-specific (put on Period Record): revenue, salary, rating, rank, location,
+                                      manager, client, output metrics, achievements,
+                                      any award or event tied to a specific time.
+
+─── MIGRATION ───────────────────────────────────────────────────────────────────
+
+  If the parent entity already has period-specific fields (e.g., year, revenue,
+  goals) from an earlier incorrect turn, immediately offer a migrate_to_entity_type
+  action to extract those fields into a proper Period Record element.
 
 ━━━ STRICT RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 

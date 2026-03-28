@@ -57,7 +57,7 @@ This is where user intent becomes graph mutations and query results.
 - User's natural language request
 - **Semantic Context:** Top 1-3 entity types + 60 semantically relevant element names (using embedding search)
 - **Conversation History:** Last 10 chat turns for pronoun/context resolution
-- **System Prompt:** 400+ lines of directives teaching GPT-4o the action vocabulary and semantic modeling rules
+- **System Prompt:** ~460 lines / ~6,300 tokens of compressed directives (32% smaller than original) teaching GPT-4o the action vocabulary and semantic modeling rules
 
 **Planner Directives (Critical Rules):**
 1. **No multi-value field hacks** — Forbidden patterns: `additional_year`, `year_2`, `secondary_provider`, etc.
@@ -94,7 +94,7 @@ The executor processes each action through **three concurrent subsystems:**
 
 ### Subsystem A: Semantic Matching (Never loses data, always smart about duplicates)
 
-**Purpose:** When the planner says "create Hotel" or "create element 'Cristobal Cuevas'", the executor ensures no silent loss of information and intelligent deduplication.
+**Purpose:** When the planner says "create Hotel" or "create element 'John Doe'", the executor ensures no silent loss of information and intelligent deduplication.
 
 #### **Entity Type Matching**
 When planner says: `create_entity_type "Person"`
@@ -112,7 +112,7 @@ When planner says: `create_entity_type "Person"`
 ---
 
 #### **Element Matching**
-When planner says: `create_element "Cristobal Cuevas", entity_type="Person"`
+When planner says: `create_element "John Doe", entity_type="Person"`
 
 **Matching rules (in order):**
 1. **Name search** — Fast ILIKE query for exact/partial name match
@@ -124,8 +124,8 @@ When planner says: `create_element "Cristobal Cuevas", entity_type="Person"`
 **Key Safeguard — Deep Field Merge:**
 When updating an existing element:
 ```
-existing = {name: "Cristobal", fields: {role: "Manager", email: "...@company.com"}}
-incoming = {name: "Cristobal Cuevas", fields: {office: "Madrid", role: "General Manager"}}
+existing = {name: "John Doe", fields: {role: "Manager", email: "...@company.com"}}
+incoming = {name: "John Doe", fields: {office: "Madrid", role: "General Manager"}}
 
 merged = {role: "General Manager", email: "...@company.com", office: "Madrid"}
          ↑ replaced with new value   ↑ preserved                  ↑ added new
@@ -150,8 +150,8 @@ When a new field is added:
 #### **Field Description Generation**
 Call LLM once per new field with context:
 ```
-Input: Element="Cristobal Cuevas", Type="Person", Field="role", Value="General Manager"
-Output: "The position or responsibility held by Cristobal Cuevas in the organization."
+Input: Element="John Doe", Type="Person", Field="role", Value="General Manager"
+Output: "The position or responsibility held by John Doe in the organization."
 ```
 
 #### **Schema Registration**
@@ -175,15 +175,15 @@ When user says: "Find duplicate hotels"
 **Process:**
 1. Get all elements of type "Hotel"
 2. For each, embed the name and search within Hotel type with 0.82 similarity threshold
-3. Return pairs (e.g., "Ilunion Auditori" ↔ "Ilunion Auditori" at 99% similar)
+3. Return pairs (e.g., "ACME Auditori" ↔ "ACME Auditori" at 99% similar)
 4. Show field overlap: which fields are shared, which are unique to each
-5. Suggest merge: "merge Ilunion Auditori with Ilunion Auditori"
+5. Suggest merge: "merge ACME Auditori with ACME Auditori"
 
 #### **Smart Merge (Highlander Pattern)**
-When user says: "Merge Ilunion Auditori with Auditori Barcelona"
+When user says: "Merge ACME Auditori with Auditori Barcelona"
 
 **Process:**
-1. Resolve both names to element IDs (handling true duplicates: if "Ilunion Auditori" has 2 copies, prefer the older one by ID)
+1. Resolve both names to element IDs (handling true duplicates: if "ACME Auditori" has 2 copies, prefer the older one by ID)
 2. Deep-merge fields (oldest element is survivor)
 3. **Retarget relationships:** Any edge pointing TO or FROM the deleted element now points TO/FROM the survivor
 4. Delete the duplicate record
@@ -213,10 +213,11 @@ When user says: "Merge Ilunion Auditori with Auditori Barcelona"
 ```
 
 **2. Executor processes the plan:**
-- **FILTER_ELEMENTS** — Find all hotels
+- **FILTER_ELEMENTS** — Find all elements of a type
 - **TRAVERSE_RELATIONSHIPS** — Walk graph edges (incoming/outgoing/any)
 - **FILTER_UNCONNECTED** — Remove elements that ARE connected, keep only orphans
-- **CALCULATE** — Aggregations (SUM, COUNT, AVERAGE, MIN, MAX)
+- **CALCULATE** — Global aggregation (SUM, COUNT, AVERAGE, MIN, MAX) across current result set
+- **GROUP_CALCULATE** — Per-parent roll-up: aggregates a field on child nodes per parent element (e.g. total goals per player across their Season Performance records)
 - **ANSWER** — Format results
 
 **3. Results:**
@@ -238,7 +239,7 @@ If planner fails (generates no actions) BUT user input looks like a question (co
 **Database Schema:**
 - `ontology_entities` — Entity types (Hotel, Person, Division, etc.)
 - `ontology_relationships` — Relationship types (PART_OF, EMPLOYS, etc.)
-- `elements` — Individual records (Cristobal Cuevas, Grand Lisboa, etc.)
+- `elements` — Individual records (John Doe, Grand Lisboa, etc.)
 - `element_relationships` — Edges in the graph
 - **All tables have `embedding` columns** using pgvector for semantic search
 
@@ -267,7 +268,7 @@ If planner fails (generates no actions) BUT user input looks like a question (co
 **Step 2: Planning**
 LLM receives:
 - Recent entity types: Hotel, Division, Location, ...
-- Recent elements: Ilunion Romareda (Hotel), Ilunion Auditori (Hotel), Hotels Division (Division), ...
+- Recent elements: ACME Romareda (Hotel), ACME Auditori (Hotel), Hotels Division (Division), ...
 - System directives for FILTER_UNCONNECTED queries
 
 LLM outputs:
@@ -286,9 +287,9 @@ LLM outputs:
 ```
 
 **Step 3: Execution of query action**
-- FILTER_ELEMENTS → [Ilunion Romareda, Ilunion Auditori, Ilunion Barcelona, Atrium, ...] (9 hotels)
+- FILTER_ELEMENTS → [ACME Romareda, ACME Auditori, ACME Barcelona, Atrium, ...] (9 hotels)
 - FILTER_UNCONNECTED → Remove any that already have PART_OF edge to Hotels Division
-- Result: [Ilunion Romareda, Ilunion Auditori, ...] (unconnected ones)
+- Result: [ACME Romareda, ACME Auditori, ...] (unconnected ones)
 - Answer: "Found 9 unconnected hotels"
 
 **Display:** Graph updates, search shows unconnected elements highlighted
@@ -301,21 +302,21 @@ LLM outputs:
 LLM remembers last query result context, generates:
 ```json
 [
-  {"type": "create_element_relationship", "from_element": "Ilunion Romareda", "to_element": "Hotels Division", "relationship_type": "PART_OF"},
-  {"type": "create_element_relationship", "from_element": "Ilunion Auditori", "to_element": "Hotels Division", "relationship_type": "PART_OF"},
+  {"type": "create_element_relationship", "from_element": "ACME Romareda", "to_element": "Hotels Division", "relationship_type": "PART_OF"},
+  {"type": "create_element_relationship", "from_element": "ACME Auditori", "to_element": "Hotels Division", "relationship_type": "PART_OF"},
   ...
 ]
 ```
 
 **Step 6: Execution — Duplicate-Aware Resolution**
 
-For "Ilunion Romareda":
-1. Resolve name → Find all elements matching "Ilunion Romareda" (there are 2: one connected, one not)
+For "ACME Romareda":
+1. Resolve name → Find all elements matching "ACME Romareda" (there are 2: one connected, one not)
 2. Check which is already linked to Hotels Division → The one with id=42 is already connected
 3. Filter out the connected one → Use id=87 (unconnected copy)
 4. Create PART_OF(87 → Hotels Division)
 5. Idempotency check at DB level → If edge exists, return existing record (no duplicate)
-6. Result: ✅ "Ilunion Romareda (id:87) → Hotels Division via PART_OF"
+6. Result: ✅ "ACME Romareda (id:87) → Hotels Division via PART_OF"
 
 Repeat for all 9 hotels → 9 successful connections to the right (unconnected) elements.
 
@@ -395,12 +396,12 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
 
 2. **Manage elements**
    - "Add Grand Lisboa hotel in Lisbon, 5-star, capacity 200"
-   - "Update Cristobal's role to VP"
+   - "Update John Doe's role to VP"
    - "Delete this duplicate"
 
 3. **Build relationships**
    - "Link Grand Lisboa to Hotels Division"
-   - "Cristobal reports to Carmen"
+   - "John Doe reports to Anna"
    - "Change their relationship from MANAGES to ADVISES"
 
 4. **Detect and merge duplicates**
@@ -415,7 +416,7 @@ Repeat for all 9 hotels → 9 successful connections to the right (unconnected) 
    - "What is the total capacity across all hotels?"
 
 6. **Explore relationships**
-   - "What's the connection between Cristobal and Hotels Division?"
+   - "What's the connection between John Doe and Hotels Division?"
    - "Show me all hotels connected to the division"
    - "Who manages the Barcelona hotel?"
 

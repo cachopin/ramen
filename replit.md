@@ -105,10 +105,13 @@ This Ramen app lives alongside the existing pnpm monorepo workspace but is a sta
 
 - **Multi-instance architecture (COMPLETE)**: Full multi-tenancy — every DB function now scoped by `instance_id`; `instances` table + UUID FK on all 4 tables; new `schema_migration_instances.sql`
 - **Instance selector UI**: Dropdown + "Create KB" button at the top of app.py; switching instance resets all active state
-- **brain.py fully threaded**: `instance_id` threaded through every function: `_build_relevant_context`, `_detect_new_entity_types`, `_auto_ensure_entity_type`, `_auto_ensure_rel_type`, `_resolve_elements`, `_resolve_entity_type`, all handle_* handlers, `execute_query_plan`, `_smart_create_relationship`, `_auto_create_element_for_rel`, and `process_input`
-- **Multi-target relationships**: Elements can now have multiple PART_OF edges to different targets (e.g., Project belongs to 2026 AND 2027)
-- **Native graph navigation**: Replaced PyVis with streamlit-agraph for direct click-to-navigate
-- **Cross-type neighbor visibility**: Graph focus mode shows all connected elements, ignoring type filter
+- **brain.py fully threaded**: `instance_id` threaded through every function
+- **Multi-target relationships**: Elements can have multiple edges of same type to different targets
+- **Native graph navigation**: streamlit-agraph with direct click-to-navigate; cross-type focus mode
+- **DIRECTIVE 15 — Period Record Pattern**: All time-varying data anchored to Period Record hub nodes; strict creation order (WHO first), no phantom fields, one record per mentioned period
+- **DIRECTIVE 2b — 5W Narrative Decomposition**: WHO/WHEN/WHAT/WHERE framework extracts all entities from narrative input; alias/nickname resolution in same message; multiple periods → multiple Period Records
+- **GROUP_CALCULATE query operation**: Per-parent roll-up aggregation — e.g. total goals per player across all Season Performance records
+- **Prompt optimisation**: PLANNER_SYSTEM reduced 32% (~9,250 → ~6,300 tokens); removed duplicate examples, verbose sub-sections, and decorative markers; no ILUNION or personal name references remain
 
 ## Database Schema (5 tables)
 

@@ -1,5 +1,18 @@
 -- ═══════════════════════════════════════════════════════════════════════════
--- Ramen Knowledge Graph — Instance Migration
+-- RAMEN Knowledge Graph — V1 → V2 Migration (Multi-instance upgrade)
+--
+-- FOR EXISTING USERS ONLY — if you already have data in a V1 schema
+-- (tables without instance_id columns).
+--
+-- NEW INSTALLS: run schema.sql instead — it includes everything from scratch.
+--
+-- What this does:
+--   • Creates the 'instances' table and seeds the Default knowledge base
+--   • Adds instance_id FK to all 4 core tables
+--   • Migrates existing rows to the Default instance
+--   • Drops old global UNIQUE constraints, adds per-instance ones
+--   • Replaces the 3 RPC functions with instance-scoped versions
+--
 -- Run ONCE in: Supabase Dashboard → SQL Editor → New Query
 -- ═══════════════════════════════════════════════════════════════════════════
 

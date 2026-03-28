@@ -1,54 +1,10 @@
-# See https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files for more about ignoring files.
+# ─── Secrets & environment ────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
 
-# compiled output
-dist
-tmp
-out-tsc
-*.tsbuildinfo
-.expo
-.expo-shared
-
-# dependencies
-node_modules
-
-# IDEs and editors
-/.idea
-.project
-.classpath
-.c9/
-*.launch
-.settings/
-*.sublime-workspace
-
-# IDE - VSCode
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
-
-# misc
-/.sass-cache
-/connect.lock
-/coverage
-/libpeerconnection.log
-npm-debug.log
-yarn-error.log
-testem.log
-/typings
-
-# System Files
-.DS_Store
-Thumbs.db
-
-.cursor/rules/nx-rules.mdc
-.github/instructions/nx.instructions.md
-
-# Replit
-.cache/
-.local/
-
-# Python
+# ─── Python ───────────────────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *.pyo
@@ -56,6 +12,46 @@ __pycache__/
 .venv/
 venv/
 env/
+.pythonlibs/
+uv.lock
 
-# Streamlit secrets (never commit API keys)
-.streamlit/secrets.toml
+# ─── Node / pnpm ──────────────────────────────────────────────────────────────
+node_modules/
+dist/
+tmp/
+out-tsc/
+*.tsbuildinfo
+pnpm-lock.yaml
+
+# ─── Replit internals (not useful outside Replit) ────────────────────────────
+.cache/
+.local/
+.upm/
+.replit
+.replitignore
+.npmrc
+
+# ─── Attached assets (may contain user data or large binary files) ────────────
+attached_assets/
+
+# ─── Build artefacts ──────────────────────────────────────────────────────────
+.expo
+.expo-shared
+/coverage
+/typings
+
+# ─── IDE ──────────────────────────────────────────────────────────────────────
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.sublime-workspace
+*.launch
+.DS_Store
+Thumbs.db
+
+# ─── Misc ─────────────────────────────────────────────────────────────────────
+npm-debug.log
+yarn-error.log
+.cursor/
+.github/instructions/nx.instructions.md

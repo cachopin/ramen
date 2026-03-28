@@ -19,7 +19,9 @@ Ramen is a Python-based Agentic Knowledge Graph built with Streamlit, LlamaIndex
 | `app.py` | Streamlit UI — chat sidebar + graph state visualizer |
 | `brain.py` | LlamaIndex reasoning engine — intent parsing, reconciliation, field description generation |
 | `database.py` | Supabase interaction layer — all CRUD for the 4 tables |
-| `schema.sql` | Supabase SQL schema — run once in the Supabase SQL editor |
+| `schema.sql` | Complete Supabase schema for fresh installs — run once in the SQL editor |
+| `schema_migration_v1_to_v2.sql` | Upgrade script for existing V1 databases (adds multi-instance support) |
+| `.env.example` | Environment variable template — copy to `.env` and fill in credentials |
 | `requirements.txt` | Python dependencies |
 
 ## Two-Level Knowledge Model
@@ -60,9 +62,10 @@ Before any INSERT, `brain.py` checks:
 
 ## Setup
 
-1. Run `schema.sql` in your Supabase SQL editor to create the 4 core tables.
-2. Run `schema_migration_instances.sql` in Supabase to add multi-instance support (adds `instances` table + `instance_id` FK to all 4 tables + updates the 3 RPC functions).
-3. Add the three secrets above in Replit Secrets.
+1. Copy `.env.example` to `.env` and fill in your credentials (or set them as Replit Secrets).
+2. **Fresh install**: run `schema.sql` in your Supabase SQL editor — creates all 5 tables + indexes + RPC functions.
+   **Existing V1 database**: run `schema_migration_v1_to_v2.sql` instead to upgrade in-place.
+3. Start the app — the Default knowledge base is seeded automatically.
 4. The Streamlit app starts automatically on port 5000.
 
 ## Workflow
@@ -103,7 +106,7 @@ This Ramen app lives alongside the existing pnpm monorepo workspace but is a sta
 
 ## Recent Improvements (2026-03-28)
 
-- **Multi-instance architecture (COMPLETE)**: Full multi-tenancy — every DB function now scoped by `instance_id`; `instances` table + UUID FK on all 4 tables; new `schema_migration_instances.sql`
+- **Multi-instance architecture (COMPLETE)**: Full multi-tenancy — every DB function now scoped by `instance_id`; `instances` table + UUID FK on all 4 tables; upgrade path via `schema_migration_v1_to_v2.sql`
 - **Instance selector UI**: Dropdown + "Create KB" button at the top of app.py; switching instance resets all active state
 - **brain.py fully threaded**: `instance_id` threaded through every function
 - **Multi-target relationships**: Elements can have multiple edges of same type to different targets

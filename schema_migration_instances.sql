@@ -38,9 +38,22 @@ ALTER TABLE element_relationships  ALTER COLUMN instance_id SET NOT NULL;
 ALTER TABLE ontology_entities      DROP CONSTRAINT IF EXISTS ontology_entities_name_key;
 ALTER TABLE ontology_relationships DROP CONSTRAINT IF EXISTS ontology_relationships_name_key;
 
--- 7. Add per-instance unique constraints
-ALTER TABLE ontology_entities      ADD CONSTRAINT IF NOT EXISTS ontology_entities_instance_name_key      UNIQUE (instance_id, name);
-ALTER TABLE ontology_relationships ADD CONSTRAINT IF NOT EXISTS ontology_relationships_instance_name_key UNIQUE (instance_id, name);
+-- 7. Add per-instance unique constraints (guarded — safe to run more than once)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'ontology_entities_instance_name_key'
+    ) THEN
+        ALTER TABLE ontology_entities ADD CONSTRAINT ontology_entities_instance_name_key UNIQUE (instance_id, name);
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'ontology_relationships_instance_name_key'
+    ) THEN
+        ALTER TABLE ontology_relationships ADD CONSTRAINT ontology_relationships_instance_name_key UNIQUE (instance_id, name);
+    END IF;
+END;
+$$;
 
 -- 8. Indexes for instance_id filtering
 CREATE INDEX IF NOT EXISTS idx_ont_entities_instance ON ontology_entities(instance_id);

@@ -9,3 +9,9 @@ Ramen is currently an experimental project built for utility and exploration. To
 ## License
 
 This project is licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0). See [LICENSE.md](LICENSE.md) for the full text.
+
+## Author
+
+**Alejandro Fernandez Rodriguez** — Spain
+
+Copyright © 2026. All rights reserved.

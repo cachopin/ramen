@@ -1150,6 +1150,7 @@ def handle_link_same_as(element_a_name: str, element_b_name: str, instance_id: s
     db.create_element_relationship(
         el_a["id"], el_b["id"], rel_type_id,
         f'"{el_a["name"]}" and "{el_b["name"]}" refer to the same real-world entity.',
+        instance_id,
     )
     return (
         f"🔗 **Linked \"{el_a['name']}\" ↔ \"{el_b['name']}\" via SAME_AS.**\n"
@@ -1603,6 +1604,7 @@ _HIERARCHY_REL_TYPES = {
 def _smart_create_relationship(
     from_id: int, to_id: int,
     rel_type_id: int, rel_type_name: str, description: str,
+    instance_id: str = "",
 ) -> list[str]:
     """
     Create a relationship, guarding only against true duplicates and reverse
@@ -1641,7 +1643,7 @@ def _smart_create_relationship(
         if conflict.get("deleted"):
             msgs.append(f"⚠️ Removed conflicting reverse **{rel_type_name}** link.")
 
-    rel = db.create_element_relationship(from_id, to_id, rel_type_id, description)
+    rel = db.create_element_relationship(from_id, to_id, rel_type_id, description, instance_id)
     msgs.append("ok" if rel else "❌ Failed to save the relationship.")
     return msgs
 
@@ -2203,6 +2205,7 @@ def process_input(
             sub_msgs = _smart_create_relationship(
                 el_from["id"], el_to["id"], rel_id, rel_type_name,
                 description or f"{el_from['name']} {rel_type_name} {el_to['name']}.",
+                instance_id,
             )
             sub_display = [m for m in sub_msgs if m != "ok"]
             link_line = (
@@ -2340,7 +2343,7 @@ def process_input(
                     skipped_count += 1
                     continue
                 desc = description or f"{src_el['name']} {rel_type_name} {target_el['name']}."
-                _smart_create_relationship(src_el["id"], _target_id, rel_id, rel_type_name, desc)
+                _smart_create_relationship(src_el["id"], _target_id, rel_id, rel_type_name, desc, instance_id)
                 linked_count += 1
 
             filter_desc = (

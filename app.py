@@ -966,6 +966,44 @@ def render_health_dashboard(graph: dict):
         ]
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
+    # ── Danger Zone ────────────────────────────────────────────────────────────
+    st.markdown("---")
+    with st.expander("⚠️ Danger Zone", expanded=False):
+        inst_name = st.session_state.get("active_instance_name", "this KB")
+        st.warning(
+            f"**Wipe \"{inst_name}\"** — permanently deletes all elements, "
+            "entity types, and relationship types. The knowledge base itself "
+            "is kept so you can start fresh."
+        )
+        _confirmed = st.checkbox(
+            "I understand this cannot be undone",
+            key="wipe_kb_confirm",
+        )
+        if st.button(
+            "🗑️ Wipe all content",
+            key="wipe_kb_btn",
+            disabled=not _confirmed,
+            type="primary",
+        ):
+            _iid = st.session_state.active_instance_id
+            counts = db.wipe_instance_data(_iid)
+            load_graph.clear()
+            # Clear filter state so the now-empty KB renders cleanly
+            for _fkey in ("reg_type_ms", "graph_et_filter", "ont_type_ms",
+                          "reg_search", "inline_graph_search", "focus_search",
+                          "graph_focus_pick", "wipe_kb_confirm"):
+                st.session_state.pop(_fkey, None)
+            st.session_state["_last_seen_iid"] = None  # force filter reset on rerun
+            els     = counts.get("elements", 0)
+            rels    = counts.get("element_relationships", 0)
+            ent_tys = counts.get("ontology_entities", 0)
+            rel_tys = counts.get("ontology_relationships", 0)
+            st.success(
+                f"Wiped: {els} element(s), {rels} relationship(s), "
+                f"{ent_tys} entity type(s), {rel_tys} relationship type(s)."
+            )
+            st.rerun()
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 4. REASONING LEDGER

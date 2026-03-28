@@ -111,6 +111,36 @@ def delete_instance(instance_id: str) -> bool:
         return False
 
 
+def wipe_instance_data(instance_id: str) -> dict:
+    """
+    Erase all content in the instance (elements, relationships, entity types,
+    relationship types) while keeping the instance record itself intact.
+    Returns counts of deleted rows per table.
+    """
+    client = get_client()
+    counts: dict[str, int] = {}
+    # Order matters: child tables first to satisfy FK constraints
+    tables = [
+        "element_relationships",   # refs elements
+        "elements",                # refs ontology_entities
+        "ontology_relationships",  # refs ontology_entities
+        "ontology_entities",       # root ontology
+    ]
+    for table in tables:
+        try:
+            res = (
+                client.table(table)
+                .delete()
+                .eq("instance_id", instance_id)
+                .execute()
+            )
+            counts[table] = len(res.data or [])
+        except Exception as e:
+            print(f"[DB] wipe_instance_data error on {table}: {e}", flush=True)
+            counts[table] = -1
+    return counts
+
+
 # ── Ontology Entities ──────────────────────────────────────────────────────────
 
 def list_entity_types(instance_id: str) -> list[dict]:

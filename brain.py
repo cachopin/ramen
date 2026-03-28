@@ -363,6 +363,8 @@ Within a single response, ALWAYS emit actions in this order:
 
 { "type": "migrate_to_entity_type", "entity_type": str }
 
+{ "type": "wipe_kb" }
+
 ━━━ DIRECTIVE 10 — DUPLICATE DETECTION & TARGETED MERGES ━━━━━━━━━━━━━━━━━━━━━━
 
 • When the user asks to "find duplicates", "check for repeated items", "which ones are duplicated", "are there any duplicates", or "show me duplicates":
@@ -383,6 +385,15 @@ Within a single response, ALWAYS emit actions in this order:
 
 ══ EXAMPLE: "Merge Ilunion Auditori with Auditori Barcelona" ══
 → { "type": "merge_two_elements", "element_a": "Ilunion Auditori", "element_b": "Auditori Barcelona" }
+
+━━━ DIRECTIVE 10a — WIPE KNOWLEDGE BASE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+• When the user wants to erase ALL content from the current knowledge base — all elements,
+  all entity types, all relationship types — and start fresh:
+  Trigger phrases: "wipe everything", "start fresh", "reset this KB", "clear everything",
+  "delete all entity types", "remove all categories", "purge the ontology", "nuke it".
+  → Emit: { "type": "wipe_kb" }
+  → This preserves the knowledge base instance itself; only its content is erased.
 
 ━━━ DIRECTIVE 10b — SCHEMA MIGRATION ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -1167,6 +1178,23 @@ def handle_link_same_as(element_a_name: str, element_b_name: str, instance_id: s
     return (
         f"🔗 **Linked \"{el_a['name']}\" ↔ \"{el_b['name']}\" via SAME_AS.**\n"
         f"Say **'merge {el_a['name']}'** to consolidate into one record."
+    )
+
+
+def handle_wipe_kb(instance_id: str) -> str:
+    """Erase all elements, entity types, and relationship types for the instance."""
+    counts = db.wipe_instance_data(instance_id)
+    if any(v < 0 for v in counts.values()):
+        return "❌ Wipe encountered errors on some tables — check server logs."
+    rels    = counts.get("element_relationships", 0)
+    els     = counts.get("elements", 0)
+    rel_tys = counts.get("ontology_relationships", 0)
+    ent_tys = counts.get("ontology_entities", 0)
+    return (
+        f"🗑️ **Knowledge base wiped.**\n\n"
+        f"Removed: {els} element(s), {rels} relationship(s), "
+        f"{ent_tys} entity type(s), {rel_tys} relationship type(s).\n\n"
+        f"The knowledge base is now empty — start a fresh story any time."
     )
 
 
@@ -1994,6 +2022,11 @@ def process_input(
             result["mode"] = "ontology"
             msg = handle_update_entity_type_description(action.get("entity_type", ""), instance_id)
             messages.append(msg)
+
+        # ── Wipe KB ────────────────────────────────────────────────────────────
+        elif atype == "wipe_kb":
+            result["mode"] = "delete"
+            messages.append(handle_wipe_kb(instance_id))
 
         # ── Schema Migration ───────────────────────────────────────────────────
         elif atype == "migrate_to_entity_type":

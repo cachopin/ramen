@@ -267,6 +267,10 @@ Emergent Schema and Inference-First principles.
      direction "any"      → both directions
      Optional "relationship_type": restrict to a specific type (e.g. "HAS_CERTIFICATE")
      Optional "return_entity_type": filter traversed nodes to a given entity type
+     Optional "include_self": true → also keep the pre-traversal elements in the result set
+       Use when the anchor element(s) must be included alongside the traversed neighbours.
+       Example: "House Stark AND all its bannermen" — traverse IS_BANNERMEN_OF with include_self=true
+       so House Stark stays in the set together with House Umber.
 
    • CALCULATE (aggregation: SUM/AVERAGE/COUNT/MAX/MIN, field)
      Aggregate a field across ALL elements currently in the result set.
@@ -291,6 +295,15 @@ Emergent Schema and Inference-First principles.
    step 2: TRAVERSE_RELATIONSHIPS  direction="incoming"
            (find elements that point TO the EFQM certificates — i.e. the holders)
    step 3: ANSWER  format="List of entities that hold EFQM certifications"
+
+   EXAMPLE: "What is the total military force of House Stark with its bannermen?"
+   step 1: FILTER_ELEMENTS  entity_type="House"  conditions=[{"field":"name","operator":"eq","value":"House Stark"}]
+   step 2: TRAVERSE_RELATIONSHIPS  direction="incoming"  relationship_type="IS_BANNERMEN_OF"  include_self=true
+           (result_set = House Stark + all houses that are bannermen of House Stark)
+   step 3: TRAVERSE_RELATIONSHIPS  direction="incoming"  relationship_type="PART_OF"  return_entity_type="Military Force"
+           (result_set = all Military Forces belonging to those houses)
+   step 4: CALCULATE  aggregation="SUM"  field="strength"
+   step 5: ANSWER  format="Total military strength including bannermen"
 
    EXAMPLE: "Show all Certificate elements with type EFQM"
    step 1: FILTER_ELEMENTS  entity_type="Certificate"
@@ -390,7 +403,8 @@ Within a single response, ALWAYS emit actions in this order:
     { "step": 2, "operation": "TRAVERSE_RELATIONSHIPS",
       "direction": "incoming"|"outgoing"|"any",
       "relationship_type": str,
-      "return_entity_type": str },
+      "return_entity_type": str,
+      "include_self": bool },
     { "step": 3, "operation": "CALCULATE", "aggregation": "SUM"|"AVERAGE"|"COUNT"|"MAX"|"MIN", "field": str },
     { "step": 4, "operation": "ANSWER", "format": str }
   ] }
@@ -1706,6 +1720,10 @@ def execute_query_plan(plan: list[dict], question: str, instance_id: str) -> str
             direction = step.get("direction", "any")
             rel_type_filter = (step.get("relationship_type") or "").lower()
             return_entity_type = (step.get("return_entity_type") or "").lower()
+            include_self = step.get("include_self", False)
+
+            # Save current result set BEFORE traversal (for include_self)
+            pre_traverse_set = list(result_set)
 
             # Resolve optional relationship type filter to an ID
             rel_type_id_filter: Optional[int] = None
@@ -1732,6 +1750,15 @@ def execute_query_plan(plan: list[dict], question: str, instance_id: str) -> str
 
             result_set = [el_id_map[eid] for eid in traversed_ids if eid in el_id_map]
 
+            # include_self=True: union the pre-traversal elements back into the result set
+            # Used when the anchor element(s) should also be included alongside traversed nodes
+            # e.g. "House Stark AND all its bannermen" — keeps House Stark in the result set
+            if include_self:
+                existing_ids = {el["id"] for el in result_set}
+                for el in pre_traverse_set:
+                    if el["id"] not in existing_ids:
+                        result_set.append(el)
+
             # Optional: filter traversed nodes to a specific entity type
             if return_entity_type:
                 type_id_map_lower = {v.lower(): k for k, v in all_entity_types.items()}
@@ -1739,7 +1766,7 @@ def execute_query_plan(plan: list[dict], question: str, instance_id: str) -> str
                 if target_type_id:
                     result_set = [e for e in result_set if e.get("entity_type_id") == target_type_id]
 
-            print(f"[TRAVERSE] direction={direction} → {len(result_set)} element(s)", flush=True)
+            print(f"[TRAVERSE] direction={direction} include_self={include_self} → {len(result_set)} element(s)", flush=True)
 
         elif op == "FILTER_UNCONNECTED":
             # Keep only elements in result_set that have NO edge to/from the anchor element.

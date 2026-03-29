@@ -1,5 +1,9 @@
 # RAMEN: Relational Agentic Memory & Emergent Network
 
+<div align="center">
+  <img src="assets/logo.png" alt="RAMEN Logo" width="200">
+</div>
+
 A Python/Streamlit Agentic Knowledge Graph powered by LlamaIndex + GPT-4o + Supabase, featuring Inference-First architecture, emergent schema discovery, and a decision cockpit UI designed to replace Excel-based workflows.
 
 ## The Ramen Philosophy: Why We Build

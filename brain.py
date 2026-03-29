@@ -305,6 +305,23 @@ Emergent Schema and Inference-First principles.
    step 4: CALCULATE  aggregation="SUM"  field="strength"
    step 5: ANSWER  format="Total military strength including bannermen"
 
+   EXAMPLE: "What is the combined military power of House Lannister and their allies?"
+   (Relationship types include: ALLIES_WITH (House→House), PART_OF (Military Force→House))
+   step 1: FILTER_ELEMENTS  entity_type="House"  conditions=[{"field":"name","operator":"eq","value":"House Lannister"}]
+   step 2: TRAVERSE_RELATIONSHIPS  direction="any"  relationship_type="ALLIES_WITH"  include_self=true
+           (direction="any" because alliances may be stored in either direction; include_self keeps House Lannister in the set)
+           (result_set = House Lannister + all allied houses)
+   step 3: TRAVERSE_RELATIONSHIPS  direction="incoming"  relationship_type="PART_OF"  return_entity_type="Military Force"
+           (result_set = Military Forces that belong to those houses)
+   step 4: CALCULATE  aggregation="SUM"  field="strength"
+   step 5: ANSWER  format="Total combined military strength of House Lannister and allies"
+
+   DIRECTION RULE FOR RELATIONSHIP TRAVERSAL:
+   Use the known relationship types context (name, from→to, description) to determine direction:
+   • If the relationship is symmetric / mutual (ALLIES_WITH, MARRIED_TO, RIVALS_WITH as peers) → use direction="any"
+   • If the relationship flows one-way (IS_BANNERMEN_OF, PART_OF, REPORTS_TO, LOCATED_IN) → use the precise incoming/outgoing
+   • When unsure, prefer direction="any" to avoid missing data
+
    EXAMPLE: "Show all Certificate elements with type EFQM"
    step 1: FILTER_ELEMENTS  entity_type="Certificate"
            conditions=[{"field": "type", "operator": "eq", "value": "EFQM"}]
@@ -661,9 +678,20 @@ def _build_light_context(instance_id: str) -> dict:
     entities = db.list_entity_types(instance_id)
     rel_types = db.list_relationship_types(instance_id)
     elements = db.list_elements(instance_id)
+    et_name = {e["id"]: e["name"] for e in entities}
+    rel_type_details = [
+        {
+            "name": r["name"],
+            "description": r.get("description", ""),
+            "from": et_name.get(r.get("from_entity_type_id"), "?"),
+            "to":   et_name.get(r.get("to_entity_type_id"),   "?"),
+        }
+        for r in rel_types
+    ]
     return {
         "entity_type_names": [e["name"] for e in entities],
         "relationship_type_names": [r["name"] for r in rel_types],
+        "relationship_type_details": rel_type_details,
         "all_element_names": [el["name"] for el in elements[:60]],
         "context_mode": "recent",
     }
@@ -780,9 +808,20 @@ def _build_relevant_context(user_text: str, instance_id: str, focused_element_id
             relevant_names.append(name)
             seen.add(name)
 
+    et_name = {e["id"]: e["name"] for e in entities}
+    rel_type_details = [
+        {
+            "name": r["name"],
+            "description": r.get("description", ""),
+            "from": et_name.get(r.get("from_entity_type_id"), "?"),
+            "to":   et_name.get(r.get("to_entity_type_id"),   "?"),
+        }
+        for r in rel_types
+    ]
     return {
         "entity_type_names": entity_type_names,
         "relationship_type_names": rel_type_names,
+        "relationship_type_details": rel_type_details,
         "all_element_names": relevant_names,
         "context_mode": "relevant" if relevant_names else "recent",
         "focused_element_name": focused_element_name,
@@ -812,10 +851,21 @@ def parse_intent(user_text: str, light_context: dict, history: list[dict]) -> di
             f"creating new ones.\n\n"
         )
 
+    _rt_details = light_context.get("relationship_type_details", [])
+    if _rt_details:
+        _rt_fmt = ", ".join(
+            f"{r['name']} ({r['from']}→{r['to']}"
+            + (f"; {r['description']}" if r.get("description") else "")
+            + ")"
+            for r in _rt_details
+        )
+    else:
+        _rt_fmt = str(light_context.get("relationship_type_names", []))
+
     context = (
         f"{focused_hint}"
         f"Known entity types: {light_context.get('entity_type_names', [])}\n"
-        f"Known relationship types: {light_context.get('relationship_type_names', [])}\n"
+        f"Known relationship types: {_rt_fmt}\n"
         f"{elements_label}: {light_context.get('all_element_names', [])}"
     )
     user_msg = (

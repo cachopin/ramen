@@ -340,18 +340,41 @@ def render_sidecar(element: dict, graph: dict):
             direction = st.radio("Direction", ["→ (this → target)", "← (target → this)"],
                                  horizontal=True, key=f"ql_dir_{sel_id}")
             if st.button("＋ Create Link", key=f"ql_btn_{sel_id}", use_container_width=True):
-                if "→" in direction:
-                    cmd = f'link "{element["name"]}" to "{target_name}" via {rt_name}'
-                else:
-                    cmd = f'link "{target_name}" to "{element["name"]}" via {rt_name}'
                 with st.spinner("Creating link…"):
                     try:
                         _iid = st.session_state.active_instance_id
-                        res = brain.process_input(cmd, _iid, chat_history=[])
-                        _append_audit(cmd, res)
-                        st.session_state.last_result = res
+
+                        # Resolve target element by name — exact lookup, no AI
+                        target_el = next((el for el in other_els if el["name"] == target_name), None)
+                        if not target_el:
+                            st.error(f"❌ Target element '{target_name}' not found.")
+                            st.stop()
+
+                        # Resolve relationship type by name — exact lookup, no AI
+                        all_rt = graph.get("ontology_relationships", [])
+                        rt_obj = next((r for r in all_rt if r["name"] == rt_name), None)
+                        if not rt_obj:
+                            st.error(f"❌ Relationship type '{rt_name}' not found.")
+                            st.stop()
+
+                        # Apply direction
+                        if "→" in direction:
+                            from_id, to_id = sel_id, target_el["id"]
+                            label = f"{element['name']} —{rt_name}→ {target_name}"
+                        else:
+                            from_id, to_id = target_el["id"], sel_id
+                            label = f"{target_name} —{rt_name}→ {element['name']}"
+
+                        # Direct DB write — bypasses AI entirely
+                        db.create_element_relationship(
+                            from_element_id=from_id,
+                            to_element_id=to_id,
+                            relationship_type_id=rt_obj["id"],
+                            description=label,
+                            instance_id=_iid,
+                        )
                         load_graph.clear()
-                        st.success(res.get("message", "Done."))
+                        st.success(f"✅ {label}")
                         st.rerun()
                     except Exception as e:
                         st.error(f"❌ {e}")

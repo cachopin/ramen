@@ -15,7 +15,7 @@ Ramen is a Self-Structuring Knowledge Graph Engine designed to close the "Shadow
 ### Watch the Demo
 
 See Ramen in action with a real-world Game of Thrones scenario:  
-**[Ramen Demo: A Game of Thrones Knowledge Graph](https://youtu.be/j0jxKEYrVyY)**
+**[Ramen Demo: A Game of Thrones Knowledge Graph](https://youtu.be/-tyfIbpc7-U)**
 
 The demo walks through building a multi-house geopolitical knowledge graph, performing semantic deduplication, and running complex multi-hop traversals to compare military forces.
 

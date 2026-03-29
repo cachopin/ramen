@@ -2,6 +2,28 @@
 
 A Python/Streamlit Agentic Knowledge Graph powered by LlamaIndex + GPT-4o + Supabase, featuring Inference-First architecture, emergent schema discovery, and a decision cockpit UI designed to replace Excel-based workflows.
 
+## The Ramen Philosophy: Why We Build
+
+Ramen is a Self-Structuring Knowledge Graph Engine designed to close the "Shadow IT" gap—that space between rigid, slow-moving enterprise systems (ERP/CRM) and the agile but fragmented world of spreadsheets. We believe business data is too fast for upfront schema design. Ramen follows the **Inference-First rule**: the system never blocks a user because a field or relationship type doesn't exist yet; it learns and creates the structure on the fly. By combining LLM-powered planning with semantic deduplication, graph traversal, and emergent ontology discovery, Ramen delivers a living knowledge graph that grows with your business—no weeks of schema modeling, no spreadsheet chaos, just your data, captured and organized as it emerges.
+
+## Current Limitations (The "Wild West" Phase)
+
+While Ramen's reasoning engine is robust, this version is an isolated architectural prototype. Please note the following known flaws:
+
+- **No Permission Tiering**: The current environment is entirely flat. There is no Role-Based Access Control (RBAC).
+- **Global Edit Privileges**: Any user with access to the instance can add, modify, or delete any entity, relationship, or schema definition.
+- **Database Vulnerability**: Because permissions are not yet implemented, a single user or action could potentially wipe the entire database of an instance.
+- **Security Posture**: Ramen is currently designed for single-user sandboxes or trusted internal environments. It is not yet hardened for public multi-tenant collaboration.
+
+## The Roadmap: Towards an Agentic Action Engine
+
+Our vision is to move from a "Knowledge Graph" to an "Action Graph." Future development will focus on:
+
+- **Prompt-Programmed Logic**: Enabling users to define business rules via natural language (e.g., "When a new Lead is created, automatically link them to the nearest Regional Office and alert the manager").
+- **Chained Trigger Events**: Implementing an event-driven architecture where one graph mutation can trigger a sequence of automated logic steps.
+- **Governance & Approvals**: Building a "Human-in-the-loop" layer where high-impact actions (like massive set deletions or merges) require explicit administrative approval.
+- **External API Integration**: Connecting Ramen to the outside world, allowing the graph to fetch real-time data or trigger actions in external software (Slack, Salesforce, SAP) via bi-directional API hooks.
+
 ## 🛑 Contributions
 
 Ramen is currently an experimental project built for utility and exploration. To keep the codebase clean and avoid the administrative overhead of managing external contributors, I am not accepting Pull Requests or external code contributions at this time. You are welcome to fork the project for your own use under the terms of the AGPL v3.

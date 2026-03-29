@@ -53,6 +53,24 @@ for _k, _v in _SS_DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
+# ── Restore last-used instance from URL param (?kb=<uuid>) ──────────────────────
+# Only runs on a fresh session (active_instance_id is still the hardcoded default).
+# On reload/refresh the browser preserves the URL, so the user lands on their last KB.
+_kb_param = st.query_params.get("kb")
+if (
+    _kb_param
+    and st.session_state.active_instance_id == _DEFAULT_INSTANCE_ID
+    and _kb_param != _DEFAULT_INSTANCE_ID
+):
+    try:
+        _kb_all = db.list_instances()
+        _kb_match = next((i for i in _kb_all if i["id"] == _kb_param), None)
+        if _kb_match:
+            st.session_state.active_instance_id   = _kb_match["id"]
+            st.session_state.active_instance_name = _kb_match["name"]
+    except Exception:
+        pass  # silently fall back to default
+
 # ── Instance-change detection ───────────────────────────────────────────────────
 # Must run BEFORE any filter widget renders so all multiselects start clean.
 _current_iid = st.session_state.active_instance_id
@@ -929,12 +947,12 @@ def render_health_dashboard(graph: dict):
     # ── Entity type filter ─────────────────────────────────────────────────────
     all_et_names = [e["name"] for e in entities]
     _ont_prior = [t for t in st.session_state.get("ont_type_ms", all_et_names) if t in all_et_names]
+    st.session_state["ont_type_ms"] = _ont_prior   # pre-set before widget renders (no default= quirk)
     oc1, oc2 = st.columns([5, 1])
     with oc1:
         ont_selected = st.multiselect(
             "ont_filter",
             options=all_et_names,
-            default=_ont_prior,
             placeholder="Filter entity types… (use X to clear)",
             label_visibility="collapsed",
             key="ont_type_ms",
@@ -1149,11 +1167,13 @@ with _inst_col1:
         key="inst_selector",
     )
     if _sel_name != st.session_state.active_instance_name:
+        _new_iid = _inst_options[_sel_name]
         st.session_state.active_instance_name = _sel_name
-        st.session_state.active_instance_id   = _inst_options[_sel_name]
+        st.session_state.active_instance_id   = _new_iid
         st.session_state.active_element_id    = None
         st.session_state.pending_request      = None
         st.session_state.pending_actions      = None
+        st.query_params["kb"] = _new_iid      # persist in URL so reload lands here
         load_graph.clear()
         st.rerun()
 
@@ -1174,6 +1194,7 @@ with _inst_col3:
                     st.session_state.active_element_id    = None
                     st.session_state.pending_request      = None
                     st.session_state.pending_actions      = None
+                    st.query_params["kb"] = _created["id"]  # persist in URL
                     load_graph.clear()
                     st.success(f"Created **\"{_ni}\"** (code: {_created.get('code', '?')})")
                     st.rerun()
